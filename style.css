@@ -419,3 +419,98 @@ button {
 .toast.hidden {
   display: none;
 }
+
+.hidden {
+  display: none !important;
+}
+
+.mode-switch {
+  display: flex;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.mode-btn {
+  background: transparent;
+  color: var(--muted);
+  border: none;
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.mode-btn.active {
+  background: var(--primary);
+  color: #fff;
+}
+
+.gemini-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.gemini-config-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.gemini-config-row input[type="text"] {
+  flex: 1;
+  min-width: 220px;
+}
+
+input[type="password"],
+.select-input {
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 14px;
+  font-family: inherit;
+  outline: none;
+}
+
+.gemini-messages {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 440px;
+  overflow-y: auto;
+}
+
+.gemini-msg {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+}
+
+.gemini-msg.user {
+  border-left: 3px solid var(--primary);
+}
+
+.gemini-msg.model {
+  border-left: 3px solid var(--success);
+}
+
+.gemini-msg-role {
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 4px;
+  display: flex;
+  justify-content: space-between;
+}
+
+.gemini-msg-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 14px;
+}
