@@ -687,7 +687,7 @@ document.querySelectorAll(".mode-btn").forEach((btn) => {
 
 const defaultProxy = window.location.hostname.endsWith(".netlify.app")
   ? "/.netlify/functions/gemini"
-  : localStorage.getItem("buffer_gemini_proxy") || "";
+  : localStorage.getItem("buffer_gemini_proxy") || "https://buffer-site.netlify.app/.netlify/functions/gemini";
 $("geminiProxyUrl").value = defaultProxy;
 $("geminiProxyUrl").addEventListener("change", () => {
   localStorage.setItem("buffer_gemini_proxy", $("geminiProxyUrl").value.trim());
