@@ -17,7 +17,7 @@ export async function handler(event) {
     };
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.GEMINI_API_KEY || process.env.aistudio;
   if (!apiKey) {
     return {
       statusCode: 500,
