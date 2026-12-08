@@ -1,6 +1,6 @@
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, X-Proxy-Pin",
 };
 
@@ -9,20 +9,44 @@ export async function handler(event) {
     return { statusCode: 204, headers: CORS_HEADERS, body: "" };
   }
 
-  if (event.httpMethod !== "POST") {
-    return {
-      statusCode: 405,
-      headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
-      body: JSON.stringify({ error: "Method Not Allowed" }),
-    };
-  }
-
   const apiKey = process.env.GEMINI_API_KEY || process.env.aistudio;
   if (!apiKey) {
     return {
       statusCode: 500,
       headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
       body: JSON.stringify({ error: "GEMINI_API_KEY is not configured on Netlify" }),
+    };
+  }
+
+  if (event.httpMethod === "GET") {
+    const requiredPin = process.env.PROXY_PIN;
+    if (requiredPin) {
+      const providedPin = event.headers["x-proxy-pin"] || event.headers["X-Proxy-Pin"] || (event.queryStringParameters && event.queryStringParameters.pin) || "";
+      if (providedPin !== requiredPin) {
+        return {
+          statusCode: 401,
+          headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
+          body: JSON.stringify({ error: "Неверный PIN-код прокси" }),
+        };
+      }
+    }
+    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`);
+    const data = await r.json();
+    const models = (data.models || [])
+      .filter((m) => (m.supportedGenerationMethods || []).includes("generateContent"))
+      .map((m) => ({ id: m.name.replace(/^models\//, ""), name: m.displayName }));
+    return {
+      statusCode: r.status,
+      headers: { ...CORS_HEADERS, "Content-Type": "application/json; charset=utf-8" },
+      body: JSON.stringify({ models }),
+    };
+  }
+
+  if (event.httpMethod !== "POST") {
+    return {
+      statusCode: 405,
+      headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
+      body: JSON.stringify({ error: "Method Not Allowed" }),
     };
   }
 
