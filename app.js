@@ -545,10 +545,12 @@ $("copyLinkBtn").addEventListener("click", () => {
   showToast("Ссылка скопирована!");
 });
 
-$("newRoomBtn").addEventListener("click", () => {
-  const newCode = String(Math.floor(1000 + Math.random() * 9000));
-  enterRoom(newCode);
-  showToast("Создана новая комната: " + newCode);
+$("joinRoomInput").addEventListener("input", (e) => {
+  const val = e.target.value.trim();
+  if (/^\d{4}$/.test(val) && val !== currentRoom) {
+    enterRoom(val);
+    showToast("Подключение к комнате " + val);
+  }
 });
 
 $("joinRoomBtn").addEventListener("click", () => {
@@ -590,15 +592,60 @@ $("fileInput").addEventListener("change", (e) => {
 });
 
 const dropZone = $("dropZone");
-dropZone.addEventListener("dragover", (e) => {
-  e.preventDefault();
-  dropZone.classList.add("dragover");
+let dragCounter = 0;
+document.addEventListener("dragenter", (e) => {
+  if (e.dataTransfer && Array.from(e.dataTransfer.types).includes("Files")) {
+    dragCounter++;
+    dropZone.classList.add("dragover");
+  }
 });
-dropZone.addEventListener("dragleave", () => dropZone.classList.remove("dragover"));
-dropZone.addEventListener("drop", (e) => {
-  e.preventDefault();
-  dropZone.classList.remove("dragover");
-  if (e.dataTransfer.files.length) sendFiles(e.dataTransfer.files);
+document.addEventListener("dragleave", () => {
+  dragCounter = Math.max(0, dragCounter - 1);
+  if (dragCounter === 0) dropZone.classList.remove("dragover");
+});
+document.addEventListener("dragover", (e) => {
+  if (e.dataTransfer && Array.from(e.dataTransfer.types).includes("Files")) {
+    e.preventDefault();
+  }
+});
+document.addEventListener("drop", (e) => {
+  if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+    e.preventDefault();
+    dragCounter = 0;
+    dropZone.classList.remove("dragover");
+    sendFiles(e.dataTransfer.files);
+  }
+});
+
+document.addEventListener("paste", (e) => {
+  const items = e.clipboardData && e.clipboardData.items ? Array.from(e.clipboardData.items) : [];
+  const fileItems = items.filter((it) => it.kind === "file");
+  if (fileItems.length > 0) {
+    e.preventDefault();
+    const files = fileItems
+      .map((it) => it.getAsFile())
+      .filter(Boolean)
+      .map((f) => {
+        if (!f.name || f.name === "image.png") {
+          const ext = (f.type && f.type.split("/")[1]) || "png";
+          return new File([f], `screenshot_${Date.now()}.${ext}`, { type: f.type });
+        }
+        return f;
+      });
+    if (files.length) sendFiles(files);
+    return;
+  }
+
+  const active = document.activeElement;
+  if (active !== $("textInput") && active !== $("joinRoomInput")) {
+    const txt = e.clipboardData && e.clipboardData.getData("text/plain");
+    if (txt) {
+      e.preventDefault();
+      $("textInput").value = txt;
+      $("textInput").focus();
+      showToast("Текст вставлен — нажмите Ctrl+Enter для отправки");
+    }
+  }
 });
 
 document.addEventListener("visibilitychange", () => {
