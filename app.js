@@ -1,9 +1,23 @@
 // ==========================================
-// Buffer — P2P WebRTC + Encrypted GitHub Cloud
+// Buffer — E2E Encrypted HTTPS Room Sync (ntfy.sh)
 // ==========================================
 
-const PEER_PREFIX = "buf-study-";
-const CHUNK_SIZE = 64 * 1024; // 64 KB chunks for reliable WebRTC file transfer
+const NTFY_BASE = "https://ntfy.sh";
+const MAX_INLINE_B64 = 2400; // bytes of encrypted payload sent inline via POST
+const SINGLE_PUT_LIMIT = 14 * 1024 * 1024; // 14 MB (ntfy.sh max attachment is 15 MB)
+const CHUNK_SIZE = 10 * 1024 * 1024; // 10 MB per chunk for files > 14 MB
+const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50 MB max file size
+
+const senderId = Math.random().toString(36).slice(2, 10);
+
+let currentRoom = "";
+let currentTopic = "";
+let eventSource = null;
+let pollTimer = null;
+let isPollingMode = false;
+let lastEventId = null;
+const seenIds = new Set();
+const chunkBuffers = new Map(); // fileId -> { meta, parts: Map<idx, Uint8Array>, total }
 
 // ---------- UI Helpers ----------
 const $ = (id) => document.getElementById(id);
@@ -16,6 +30,24 @@ function showToast(msg) {
   showToast._t = setTimeout(() => toast.classList.add("hidden"), 2600);
 }
 
+function setStatus(state, text) {
+  const dot = $("connStatus").querySelector(".dot");
+  dot.className = "dot " + state;
+  $("connStatusText").textContent = text;
+}
+
+function setProgress(show, label = "", pct = 0) {
+  const wrap = $("progressWrap");
+  if (!show) {
+    wrap.classList.add("hidden");
+    return;
+  }
+  wrap.classList.remove("hidden");
+  $("progressText").textContent = label;
+  $("progressPct").textContent = pct + "%";
+  $("progressFill").style.width = pct + "%";
+}
+
 function formatBytes(bytes) {
   if (bytes < 1024) return bytes + " Б";
   if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " КБ";
@@ -23,7 +55,24 @@ function formatBytes(bytes) {
 }
 
 function escapeHtml(str) {
-  return str.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  return str.replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  }[c]));
+}
+
+function isSingleHttpUrl(str) {
+  const trimmed = str.trim();
+  if (!/^https?:\/\/\S+$/i.test(trimmed)) return false;
+  try {
+    const u = new URL(trimmed);
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 // Theme toggle
@@ -35,40 +84,77 @@ $("themeToggle").addEventListener("click", () => {
   localStorage.setItem("buffer_theme", document.body.classList.contains("light") ? "light" : "dark");
 });
 
-// Clear session (important for shared study PCs)
-$("clearSessionBtn").addEventListener("click", () => {
-  localStorage.removeItem("buffer_gh_token");
-  sessionStorage.removeItem("buffer_gh_token");
-  $("cloudToken").value = "";
-  $("cloudPin").value = "";
-  $("rememberToken").checked = false;
-  showToast("Токен и ключи удалены из браузера");
-});
-
-// Tabs
-document.querySelectorAll(".tab").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
-    document.querySelectorAll(".panel").forEach((p) => p.classList.remove("active"));
-    btn.classList.add("active");
-    $("tab-" + btn.dataset.tab).classList.add("active");
-  });
-});
-
-// ==========================================
-// 1. P2P MODE (WebRTC via PeerJS)
-// ==========================================
-let peer = null;
-let myCode = String(Math.floor(1000 + Math.random() * 9000));
-const connections = new Map(); // peerId -> DataConnection
-const incomingFiles = new Map(); // fileId -> { meta, chunks, received }
-
-function setP2PStatus(state, text) {
-  const dot = $("p2pStatus").querySelector(".dot");
-  dot.className = "dot " + state;
-  $("p2pStatusText").textContent = text;
+// ---------- Base64 & Crypto (Web Crypto API) ----------
+function bytesToBase64(bytes) {
+  let bin = "";
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + step));
+  }
+  return btoa(bin);
 }
 
+function base64ToBytes(b64) {
+  const bin = atob(b64.replace(/\s/g, ""));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function deriveTopic(roomCode) {
+  const data = new TextEncoder().encode("proaltgen222-buffer-v2:" + roomCode.toLowerCase());
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
+  let hex = "";
+  for (let i = 0; i < 12; i++) {
+    hex += hash[i].toString(16).padStart(2, "0");
+  }
+  return "buf-" + hex;
+}
+
+async function deriveKey(roomCode, salt) {
+  const raw = new TextEncoder().encode("buf-key-v2:" + roomCode.toLowerCase());
+  const keyMat = await crypto.subtle.importKey("raw", raw, "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt, iterations: 100000, hash: "SHA-256" },
+    keyMat,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"]
+  );
+}
+
+async function packAndEncrypt(metaObj, bodyBytes, roomCode) {
+  const metaBytes = new TextEncoder().encode(JSON.stringify(metaObj));
+  const plain = new Uint8Array(4 + metaBytes.length + bodyBytes.length);
+  new DataView(plain.buffer).setUint32(0, metaBytes.length, false);
+  plain.set(metaBytes, 4);
+  plain.set(bodyBytes, 4 + metaBytes.length);
+
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveKey(roomCode, salt);
+  const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plain));
+
+  const out = new Uint8Array(16 + 12 + cipher.length);
+  out.set(salt, 0);
+  out.set(iv, 16);
+  out.set(cipher, 28);
+  return out;
+}
+
+async function decryptAndUnpack(packedBytes, roomCode) {
+  const salt = packedBytes.slice(0, 16);
+  const iv = packedBytes.slice(16, 28);
+  const cipher = packedBytes.slice(28);
+  const key = await deriveKey(roomCode, salt);
+  const plain = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, cipher));
+  const metaLen = new DataView(plain.buffer).getUint32(0, false);
+  const meta = JSON.parse(new TextDecoder().decode(plain.slice(4, 4 + metaLen)));
+  const body = plain.slice(4 + metaLen);
+  return { meta, body };
+}
+
+// ---------- QR Rendering ----------
 function renderQR(url) {
   const container = $("qrContainer");
   container.innerHTML = "";
@@ -80,148 +166,20 @@ function renderQR(url) {
   }
 }
 
-function getShareUrl() {
-  const url = new URL(window.location.href);
-  url.search = "?room=" + myCode;
-  return url.toString();
+// ---------- Feed Rendering ----------
+function clearFeedUI() {
+  $("feed").innerHTML = `<p class="empty-hint">Пока пусто. Отправьте текст или файл с телефона или ПК.</p>`;
 }
 
-function updatePeersUI() {
-  const list = $("connectedPeersList");
-  list.innerHTML = "";
-  const hasPeers = connections.size > 0;
-  $("p2pSendTextBtn").disabled = !hasPeers;
-
-  connections.forEach((conn, id) => {
-    const shortId = id.replace(PEER_PREFIX, "");
-    const chip = document.createElement("div");
-    chip.className = "peer-chip";
-    chip.innerHTML = `<span>🟢 Устройство <b>${escapeHtml(shortId)}</b></span>`;
-    const discBtn = document.createElement("button");
-    discBtn.className = "link-btn";
-    discBtn.textContent = "Откл.";
-    discBtn.onclick = () => conn.close();
-    chip.appendChild(discBtn);
-    list.appendChild(chip);
-  });
-
-  if (hasPeers) {
-    setP2PStatus("online", `Подключено устройств: ${connections.size}`);
-  } else if (peer && peer.open) {
-    setP2PStatus("online", "Готов к подключению");
-  }
-}
-
-function initPeer() {
-  setP2PStatus("connecting", "Подключение к серверу сигналов...");
-  peer = new Peer(PEER_PREFIX + myCode);
-
-  peer.on("open", () => {
-    $("myPeerCode").textContent = myCode;
-    renderQR(getShareUrl());
-    setP2PStatus("online", "Готов к подключению");
-
-    const params = new URLSearchParams(window.location.search);
-    const targetRoom = params.get("room");
-    if (targetRoom && targetRoom !== myCode) {
-      $("remotePeerInput").value = targetRoom;
-      connectToCode(targetRoom);
-    }
-  });
-
-  peer.on("connection", (conn) => setupConnection(conn));
-
-  peer.on("error", (err) => {
-    if (err.type === "unavailable-id") {
-      myCode = String(Math.floor(1000 + Math.random() * 9000));
-      peer.destroy();
-      initPeer();
-      return;
-    }
-    setP2PStatus("offline", "Ошибка: " + err.type);
-    showToast("Ошибка P2P: " + err.type);
-  });
-}
-
-function connectToCode(rawCode) {
-  const code = rawCode.trim();
-  if (!code) return;
-  const targetId = code.startsWith(PEER_PREFIX) ? code : PEER_PREFIX + code;
-  if (connections.has(targetId)) {
-    showToast("Уже подключено к " + code);
-    return;
-  }
-  setP2PStatus("connecting", "Подключение к " + code + "...");
-  const conn = peer.connect(targetId, { reliable: true });
-  setupConnection(conn);
-}
-
-function setupConnection(conn) {
-  conn.on("open", () => {
-    connections.set(conn.peer, conn);
-    updatePeersUI();
-    showToast("Устройство подключено!");
-  });
-
-  conn.on("data", (data) => handleP2PData(conn.peer, data));
-
-  conn.on("close", () => {
-    connections.delete(conn.peer);
-    updatePeersUI();
-    showToast("Устройство отключилось");
-  });
-
-  conn.on("error", () => {
-    connections.delete(conn.peer);
-    updatePeersUI();
-  });
-}
-
-function handleP2PData(fromPeer, data) {
-  const shortFrom = fromPeer.replace(PEER_PREFIX, "");
-  if (data.type === "text") {
-    addP2PFeedItem({ kind: "text", direction: "in", from: shortFrom, text: data.text });
-    showToast("Получен текст!");
-  } else if (data.type === "file-meta") {
-    incomingFiles.set(data.fileId, {
-      name: data.name,
-      size: data.size,
-      mime: data.mime,
-      chunks: [],
-      received: 0,
-    });
-    $("p2pProgressWrap").classList.remove("hidden");
-    $("p2pProgressText").textContent = "Получение: " + data.name;
-    $("p2pProgressPct").textContent = "0%";
-    $("p2pProgressFill").style.width = "0%";
-  } else if (data.type === "file-chunk") {
-    const f = incomingFiles.get(data.fileId);
-    if (!f) return;
-    f.chunks.push(data.chunk);
-    f.received += data.chunk.byteLength;
-    const pct = Math.min(100, Math.round((f.received / f.size) * 100));
-    $("p2pProgressPct").textContent = pct + "%";
-    $("p2pProgressFill").style.width = pct + "%";
-
-    if (f.received >= f.size) {
-      const blob = new Blob(f.chunks, { type: f.mime || "application/octet-stream" });
-      incomingFiles.delete(data.fileId);
-      $("p2pProgressWrap").classList.add("hidden");
-      addP2PFeedItem({ kind: "file", direction: "in", from: shortFrom, name: f.name, size: f.size, blob });
-      showToast("Файл получен: " + f.name);
-    }
-  }
-}
-
-function addP2PFeedItem(item) {
-  const feed = $("p2pFeed");
+function addFeedItem(item) {
+  const feed = $("feed");
   const empty = feed.querySelector(".empty-hint");
   if (empty) empty.remove();
 
   const el = document.createElement("div");
   el.className = "feed-item";
-  const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  const dirLabel = item.direction === "out" ? "Отправлено" : `От ${item.from}`;
+  const time = new Date(item.ts || Date.now()).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const dirLabel = item.isMine ? "Отправлено" : "Получено";
 
   if (item.kind === "text") {
     el.innerHTML = `
@@ -235,11 +193,23 @@ function addP2PFeedItem(item) {
       navigator.clipboard.writeText(item.text);
       showToast("Скопировано!");
     };
+    if (isSingleHttpUrl(item.text)) {
+      const link = document.createElement("a");
+      link.className = "btn-primary";
+      link.href = item.text.trim();
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.style.textDecoration = "none";
+      link.textContent = "🔗 Открыть ссылку";
+      el.querySelector(".feed-actions").appendChild(link);
+    }
   } else {
     const url = URL.createObjectURL(item.blob);
+    const isImage = item.mime && item.mime.startsWith("image/");
     el.innerHTML = `
       <div class="feed-meta"><span>📎 ${dirLabel}</span><span>${time}</span></div>
       <div class="feed-text"><b>${escapeHtml(item.name)}</b> (${formatBytes(item.size)})</div>
+      ${isImage ? `<img class="feed-img-preview" src="${url}" alt="${escapeHtml(item.name)}" />` : ""}
       <div class="feed-actions">
         <a class="btn-primary" href="${url}" download="${escapeHtml(item.name)}" style="text-decoration:none;display:inline-block;">⬇️ Скачать</a>
       </div>
@@ -248,333 +218,387 @@ function addP2PFeedItem(item) {
   feed.prepend(el);
 }
 
-function sendP2PText() {
-  const text = $("p2pTextInput").value;
-  if (!text.trim() || connections.size === 0) return;
-  connections.forEach((conn) => conn.send({ type: "text", text }));
-  addP2PFeedItem({ kind: "text", direction: "out", text });
-  $("p2pTextInput").value = "";
-}
+// ---------- Receiving & Sync (SSE + Polling Fallback) ----------
+async function handleNtfyMessage(msg) {
+  if (!msg || !msg.id) return;
+  if (seenIds.has(msg.id)) return;
+  seenIds.add(msg.id);
+  lastEventId = msg.id;
 
-async function sendP2PFiles(files) {
-  if (connections.size === 0) {
-    showToast("Сначала подключите второе устройство!");
-    return;
-  }
-  for (const file of files) {
-    const fileId = Math.random().toString(36).slice(2);
-    const meta = { type: "file-meta", fileId, name: file.name, size: file.size, mime: file.type };
-    connections.forEach((conn) => conn.send(meta));
-
-    $("p2pProgressWrap").classList.remove("hidden");
-    $("p2pProgressText").textContent = "Отправка: " + file.name;
-
-    let offset = 0;
-    while (offset < file.size) {
-      const slice = file.slice(offset, offset + CHUNK_SIZE);
-      const buf = await slice.arrayBuffer();
-      connections.forEach((conn) => conn.send({ type: "file-chunk", fileId, chunk: buf }));
-      offset += buf.byteLength;
-      const pct = Math.min(100, Math.round((offset / file.size) * 100));
-      $("p2pProgressPct").textContent = pct + "%";
-      $("p2pProgressFill").style.width = pct + "%";
-      await new Promise((r) => setTimeout(r, 5));
+  let packed = null;
+  try {
+    if (msg.attachment && msg.attachment.url) {
+      const res = await fetch(msg.attachment.url, { cache: "no-store" });
+      if (!res.ok) return;
+      packed = new Uint8Array(await res.arrayBuffer());
+    } else if (typeof msg.message === "string" && msg.message.startsWith("enc:")) {
+      packed = base64ToBytes(msg.message.slice(4));
+    } else {
+      return;
     }
 
-    $("p2pProgressWrap").classList.add("hidden");
-    addP2PFeedItem({ kind: "file", direction: "out", name: file.name, size: file.size, blob: file });
-    showToast("Файл отправлен!");
+    const { meta, body } = await decryptAndUnpack(packed, currentRoom);
+    const isMine = meta.senderId === senderId;
+
+    if (meta.kind === "text") {
+      const text = new TextDecoder().decode(body);
+      addFeedItem({ kind: "text", text, isMine, ts: meta.ts });
+      if (!isMine) showToast("Получен текст!");
+    } else if (meta.kind === "file") {
+      const blob = new Blob([body], { type: meta.mime || "application/octet-stream" });
+      addFeedItem({ kind: "file", name: meta.name, size: meta.size, mime: meta.mime, blob, isMine, ts: meta.ts });
+      if (!isMine) showToast("Получен файл: " + meta.name);
+    } else if (meta.kind === "file-chunk") {
+      let buf = chunkBuffers.get(meta.fileId);
+      if (!buf) {
+        buf = { meta, parts: new Map(), total: meta.total };
+        chunkBuffers.set(meta.fileId, buf);
+      }
+      buf.parts.set(meta.idx, body);
+      const pct = Math.min(100, Math.round((buf.parts.size / buf.total) * 100));
+      setProgress(true, `Получение: ${meta.name} (${buf.parts.size}/${buf.total})`, pct);
+
+      if (buf.parts.size === buf.total) {
+        const ordered = [];
+        for (let i = 0; i < buf.total; i++) {
+          ordered.push(buf.parts.get(i));
+        }
+        const blob = new Blob(ordered, { type: meta.mime || "application/octet-stream" });
+        chunkBuffers.delete(meta.fileId);
+        setProgress(false);
+        addFeedItem({ kind: "file", name: meta.name, size: meta.size, mime: meta.mime, blob, isMine, ts: meta.ts });
+        if (!isMine) showToast("Файл получен: " + meta.name);
+      }
+    }
+  } catch {
+    // Ignore undecryptable or malformed messages
   }
 }
 
-$("copyMyCodeBtn").addEventListener("click", () => {
-  navigator.clipboard.writeText(getShareUrl());
-  showToast("Ссылка скопирована! Откройте её на телефоне");
-});
-$("connectPeerBtn").addEventListener("click", () => connectToCode($("remotePeerInput").value));
-$("remotePeerInput").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") connectToCode($("remotePeerInput").value);
-});
-$("p2pSendTextBtn").addEventListener("click", sendP2PText);
-$("p2pTextInput").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) sendP2PText();
-});
-$("p2pPasteBtn").addEventListener("click", async () => {
+async function pollOnce(initial = false) {
+  if (!currentTopic) return false;
+  const since = initial || !lastEventId ? "all" : lastEventId;
   try {
-    $("p2pTextInput").value = await navigator.clipboard.readText();
+    let res = await fetch(`${NTFY_BASE}/${currentTopic}/json?poll=1&since=${encodeURIComponent(since)}`, {
+      cache: "no-store",
+    });
+    if (!res.ok && lastEventId) {
+      res = await fetch(`${NTFY_BASE}/${currentTopic}/json?poll=1&since=1h`, { cache: "no-store" });
+    }
+    if (!res.ok) throw new Error("HTTP " + res.status);
+
+    const text = await res.text();
+    const lines = text.split("\n");
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const obj = JSON.parse(trimmed);
+        if (obj.event === "message") {
+          await handleNtfyMessage(obj);
+        }
+      } catch {
+        // Ignore malformed line
+      }
+    }
+    if (isPollingMode) {
+      setStatus("online", "Подключено (HTTPS опрос)");
+    }
+    return true;
+  } catch {
+    setStatus("offline", "Нет связи с ntfy.sh");
+    return false;
+  }
+}
+
+function startPolling(intervalMs = 2500) {
+  if (pollTimer) clearInterval(pollTimer);
+  isPollingMode = true;
+  pollTimer = setInterval(() => pollOnce(false), intervalMs);
+}
+
+function openSSE() {
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+  const since = lastEventId || "all";
+  eventSource = new EventSource(`${NTFY_BASE}/${currentTopic}/sse?since=${encodeURIComponent(since)}`);
+
+  eventSource.onopen = () => {
+    isPollingMode = false;
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    setStatus("online", "Подключено (HTTPS поток)");
+  };
+
+  eventSource.onmessage = (e) => {
+    try {
+      const obj = JSON.parse(e.data);
+      if (obj.event === "message") {
+        handleNtfyMessage(obj);
+      }
+    } catch {
+      // Ignore parse error
+    }
+  };
+
+  eventSource.onerror = () => {
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
+    setStatus("connecting", "Переход на HTTPS опрос...");
+    startPolling(2500);
+    pollOnce(false);
+  };
+}
+
+async function enterRoom(rawCode) {
+  const code = (rawCode || "").trim() || String(Math.floor(1000 + Math.random() * 9000));
+  currentRoom = code;
+
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+  isPollingMode = false;
+  seenIds.clear();
+  lastEventId = null;
+  chunkBuffers.clear();
+  clearFeedUI();
+
+  const url = new URL(window.location.href);
+  url.search = "?room=" + encodeURIComponent(code);
+  history.replaceState(null, "", url.toString());
+
+  $("roomCode").textContent = code;
+  $("joinRoomInput").value = "";
+  renderQR(url.toString());
+
+  setStatus("connecting", "Подключение по HTTPS...");
+  currentTopic = await deriveTopic(code);
+
+  const ok = await pollOnce(true);
+  if (ok) {
+    setStatus("online", "Подключено (HTTPS)");
+    openSSE();
+  } else {
+    setStatus("offline", "Нет связи с ntfy.sh");
+    startPolling(4000);
+  }
+}
+
+// ---------- Sending ----------
+function uploadBinaryToNtfy(bytes, label, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", `${NTFY_BASE}/${currentTopic}`, true);
+    xhr.setRequestHeader("Filename", "item.bin");
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && onProgress) {
+        onProgress(e.loaded, e.total);
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText));
+        } catch {
+          resolve({});
+        }
+      } else {
+        reject(new Error("HTTP " + xhr.status));
+      }
+    };
+    xhr.onerror = () => reject(new Error("Network error"));
+    xhr.send(bytes);
+  });
+}
+
+async function sendText() {
+  const text = $("textInput").value;
+  if (!text.trim() || !currentTopic) return;
+
+  const btn = $("sendTextBtn");
+  btn.disabled = true;
+  try {
+    const bodyBytes = new TextEncoder().encode(text);
+    const meta = { kind: "text", senderId, ts: Date.now() };
+    const encrypted = await packAndEncrypt(meta, bodyBytes, currentRoom);
+
+    let respData = null;
+    if (encrypted.length <= MAX_INLINE_B64) {
+      const res = await fetch(`${NTFY_BASE}/${currentTopic}`, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain; charset=utf-8" },
+        body: "enc:" + bytesToBase64(encrypted),
+      });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      respData = await res.json();
+    } else {
+      setProgress(true, "Отправка текста...", 50);
+      respData = await uploadBinaryToNtfy(encrypted, "Текст", (loaded, total) => {
+        setProgress(true, "Отправка текста...", Math.round((loaded / total) * 100));
+      });
+      setProgress(false);
+    }
+
+    if (respData && respData.id) {
+      seenIds.add(respData.id);
+      lastEventId = respData.id;
+    }
+    addFeedItem({ kind: "text", text, isMine: true, ts: meta.ts });
+    $("textInput").value = "";
+    showToast("Отправлено!");
+  } catch (err) {
+    setProgress(false);
+    showToast("Ошибка отправки: " + err.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function sendFiles(fileList) {
+  if (!currentTopic) return;
+  for (const file of fileList) {
+    if (file.size > MAX_FILE_SIZE) {
+      showToast(`Файл ${file.name} больше 50 МБ`);
+      continue;
+    }
+
+    try {
+      const ts = Date.now();
+      if (file.size <= SINGLE_PUT_LIMIT) {
+        setProgress(true, "Шифрование: " + file.name, 0);
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const meta = { kind: "file", name: file.name, mime: file.type, size: file.size, senderId, ts };
+        const encrypted = await packAndEncrypt(meta, bytes, currentRoom);
+
+        const resp = await uploadBinaryToNtfy(encrypted, file.name, (loaded, total) => {
+          setProgress(true, "Отправка: " + file.name, Math.round((loaded / total) * 100));
+        });
+        if (resp && resp.id) {
+          seenIds.add(resp.id);
+          lastEventId = resp.id;
+        }
+      } else {
+        const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+        const fileId = Math.random().toString(36).slice(2, 10);
+
+        for (let idx = 0; idx < totalChunks; idx++) {
+          const start = idx * CHUNK_SIZE;
+          const end = Math.min(file.size, start + CHUNK_SIZE);
+          const sliceBytes = new Uint8Array(await file.slice(start, end).arrayBuffer());
+          const meta = {
+            kind: "file-chunk",
+            fileId,
+            idx,
+            total: totalChunks,
+            name: file.name,
+            mime: file.type,
+            size: file.size,
+            senderId,
+            ts,
+          };
+          const encrypted = await packAndEncrypt(meta, sliceBytes, currentRoom);
+          const resp = await uploadBinaryToNtfy(encrypted, file.name, (loaded, total) => {
+            const overall = ((idx + loaded / total) / totalChunks) * 100;
+            setProgress(true, `Отправка: ${file.name} (${idx + 1}/${totalChunks})`, Math.round(overall));
+          });
+          if (resp && resp.id) {
+            seenIds.add(resp.id);
+            lastEventId = resp.id;
+          }
+        }
+      }
+
+      setProgress(false);
+      addFeedItem({ kind: "file", name: file.name, size: file.size, mime: file.type, blob: file, isMine: true, ts });
+      showToast("Файл отправлен: " + file.name);
+    } catch (err) {
+      setProgress(false);
+      showToast("Ошибка отправки файла: " + err.message);
+    }
+  }
+}
+
+// ---------- Event Listeners ----------
+$("copyLinkBtn").addEventListener("click", () => {
+  navigator.clipboard.writeText(window.location.href);
+  showToast("Ссылка скопирована!");
+});
+
+$("newRoomBtn").addEventListener("click", () => {
+  const newCode = String(Math.floor(1000 + Math.random() * 9000));
+  enterRoom(newCode);
+  showToast("Создана новая комната: " + newCode);
+});
+
+$("joinRoomBtn").addEventListener("click", () => {
+  const val = $("joinRoomInput").value.trim();
+  if (val) enterRoom(val);
+});
+
+$("joinRoomInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    const val = $("joinRoomInput").value.trim();
+    if (val) enterRoom(val);
+  }
+});
+
+$("sendTextBtn").addEventListener("click", sendText);
+$("textInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) sendText();
+});
+
+$("pasteBtn").addEventListener("click", async () => {
+  try {
+    $("textInput").value = await navigator.clipboard.readText();
   } catch {
     showToast("Разрешите доступ к буферу обмена");
   }
 });
 
-$("p2pPickFileBtn").addEventListener("click", () => $("p2pFileInput").click());
-$("p2pFileInput").addEventListener("change", (e) => {
-  if (e.target.files.length) sendP2PFiles(e.target.files);
+$("refreshBtn").addEventListener("click", async () => {
+  const ok = await pollOnce(false);
+  if (ok) showToast("Список обновлён");
+});
+
+$("clearFeedBtn").addEventListener("click", clearFeedUI);
+
+$("pickFileBtn").addEventListener("click", () => $("fileInput").click());
+$("fileInput").addEventListener("change", (e) => {
+  if (e.target.files.length) sendFiles(e.target.files);
   e.target.value = "";
 });
 
-const p2pDropZone = $("p2pDropZone");
-p2pDropZone.addEventListener("dragover", (e) => { e.preventDefault(); p2pDropZone.classList.add("dragover"); });
-p2pDropZone.addEventListener("dragleave", () => p2pDropZone.classList.remove("dragover"));
-p2pDropZone.addEventListener("drop", (e) => {
+const dropZone = $("dropZone");
+dropZone.addEventListener("dragover", (e) => {
   e.preventDefault();
-  p2pDropZone.classList.remove("dragover");
-  if (e.dataTransfer.files.length) sendP2PFiles(e.dataTransfer.files);
+  dropZone.classList.add("dragover");
 });
-
-initPeer();
-
-// ==========================================
-// 2. CLOUD MODE (GitHub Repo + AES-GCM)
-// ==========================================
-const CLOUD_BRANCH = "drop-data";
-
-function detectDefaultRepo() {
-  const host = window.location.hostname;
-  const pathParts = window.location.pathname.split("/").filter(Boolean);
-  if (host.endsWith(".github.io")) {
-    const owner = host.replace(".github.io", "");
-    const repo = pathParts[0] || "buffer-site";
-    return `${owner}/${repo}`;
-  }
-  return "proaltgen222/buffer-site";
-}
-
-$("cloudRepo").value = localStorage.getItem("buffer_repo") || detectDefaultRepo();
-const savedToken = localStorage.getItem("buffer_gh_token") || sessionStorage.getItem("buffer_gh_token");
-if (savedToken) {
-  $("cloudToken").value = savedToken;
-  $("rememberToken").checked = Boolean(localStorage.getItem("buffer_gh_token"));
-}
-
-$("cloudRepo").addEventListener("change", () => localStorage.setItem("buffer_repo", $("cloudRepo").value.trim()));
-$("cloudToken").addEventListener("input", saveTokenPref);
-$("rememberToken").addEventListener("change", saveTokenPref);
-
-function saveTokenPref() {
-  const tok = $("cloudToken").value.trim();
-  if ($("rememberToken").checked && tok) {
-    localStorage.setItem("buffer_gh_token", tok);
-    sessionStorage.removeItem("buffer_gh_token");
-  } else if (tok) {
-    sessionStorage.setItem("buffer_gh_token", tok);
-    localStorage.removeItem("buffer_gh_token");
-  }
-}
-
-// Crypto helpers (AES-GCM with PBKDF2)
-async function deriveKey(pin, salt) {
-  const enc = new TextEncoder();
-  const keyMat = await crypto.subtle.importKey("raw", enc.encode(pin), "PBKDF2", false, ["deriveKey"]);
-  return crypto.subtle.deriveKey(
-    { name: "PBKDF2", salt, iterations: 100000, hash: "SHA-256" },
-    keyMat,
-    { name: "AES-GCM", length: 256 },
-    false,
-    ["encrypt", "decrypt"]
-  );
-}
-
-async function encryptPayload(plainBytes, pin) {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await deriveKey(pin, salt);
-  const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plainBytes));
-  const out = new Uint8Array(16 + 12 + cipher.length);
-  out.set(salt, 0);
-  out.set(iv, 16);
-  out.set(cipher, 28);
-  return out;
-}
-
-async function decryptPayload(packedBytes, pin) {
-  const salt = packedBytes.slice(0, 16);
-  const iv = packedBytes.slice(16, 28);
-  const cipher = packedBytes.slice(28);
-  const key = await deriveKey(pin, salt);
-  return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, cipher));
-}
-
-function bytesToBase64(bytes) {
-  let bin = "";
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return btoa(bin);
-}
-
-function base64ToBytes(b64) {
-  const bin = atob(b64.replace(/\s/g, ""));
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-async function ghFetch(path, options = {}) {
-  const repo = $("cloudRepo").value.trim();
-  const token = $("cloudToken").value.trim();
-  const headers = { Accept: "application/vnd.github+json", ...(options.headers || {}) };
-  if (token) headers.Authorization = `Bearer ${token}`;
-  return fetch(`https://api.github.com/repos/${repo}${path}`, { ...options, headers });
-}
-
-async function ensureCloudBranch() {
-  const refRes = await ghFetch(`/git/ref/heads/${CLOUD_BRANCH}`);
-  if (refRes.ok) return true;
-  const mainRes = await ghFetch(`/git/ref/heads/main`);
-  if (!mainRes.ok) return false;
-  const mainData = await mainRes.json();
-  const createRes = await ghFetch(`/git/refs`, {
-    method: "POST",
-    body: JSON.stringify({ ref: `refs/heads/${CLOUD_BRANCH}`, sha: mainData.object.sha }),
-  });
-  return createRes.ok;
-}
-
-async function uploadToCloud(filename, metaObj, rawBytes) {
-  const pin = $("cloudPin").value;
-  const token = $("cloudToken").value.trim();
-  if (!pin) return showToast("Введите PIN-код для шифрования!");
-  if (!token) return showToast("Для загрузки нужен GitHub Token!");
-
-  $("cloudStatus").textContent = "Шифрование и загрузка...";
-  await ensureCloudBranch();
-
-  const headerBytes = new TextEncoder().encode(JSON.stringify(metaObj) + "\n");
-  const combined = new Uint8Array(headerBytes.length + rawBytes.length);
-  combined.set(headerBytes, 0);
-  combined.set(rawBytes, headerBytes.length);
-
-  const encrypted = await encryptPayload(combined, pin);
-  const path = `${Date.now()}_${filename}.enc`;
-
-  const res = await ghFetch(`/contents/${encodeURIComponent(path)}`, {
-    method: "PUT",
-    body: JSON.stringify({
-      message: "Add encrypted buffer item",
-      content: bytesToBase64(encrypted),
-      branch: CLOUD_BRANCH,
-    }),
-  });
-
-  if (res.ok) {
-    $("cloudStatus").textContent = "Загружено!";
-    showToast("Сохранено в облако");
-    refreshCloudList();
-  } else {
-    const err = await res.json().catch(() => ({}));
-    $("cloudStatus").textContent = "Ошибка: " + (err.message || res.status);
-  }
-}
-
-async function refreshCloudList() {
-  const feed = $("cloudFeed");
-  $("cloudStatus").textContent = "Загрузка списка...";
-  const res = await ghFetch(`/contents/?ref=${CLOUD_BRANCH}`);
-  if (!res.ok) {
-    $("cloudStatus").textContent = res.status === 404 ? "Ветка облака пока пуста." : `Ошибка ${res.status}`;
-    feed.innerHTML = `<p class="empty-hint">Нет файлов в облаке.</p>`;
-    return;
-  }
-
-  const items = await res.json();
-  const encItems = Array.isArray(items) ? items.filter((i) => i.name.endsWith(".enc")).reverse() : [];
-  if (encItems.length === 0) {
-    feed.innerHTML = `<p class="empty-hint">Облако пустое.</p>`;
-    $("cloudStatus").textContent = "Готово";
-    return;
-  }
-
-  feed.innerHTML = "";
-  encItems.forEach((item) => {
-    const el = document.createElement("div");
-    el.className = "feed-item";
-    el.innerHTML = `
-      <div class="feed-meta"><span>🔒 ${escapeHtml(item.name)}</span><span>${formatBytes(item.size)}</span></div>
-      <div class="feed-actions">
-        <button class="btn-primary open-btn">🔓 Расшифровать</button>
-        <button class="btn-danger-outline del-btn">Удалить</button>
-      </div>
-      <div class="decoded-area"></div>
-    `;
-
-    el.querySelector(".open-btn").onclick = async () => {
-      const pin = $("cloudPin").value;
-      if (!pin) return showToast("Введите PIN-код!");
-      try {
-        const fileRes = await ghFetch(`/git/blobs/${item.sha}`);
-        const blobData = await fileRes.json();
-        const packed = base64ToBytes(blobData.content);
-        const plain = await decryptPayload(packed, pin);
-        const nlIdx = plain.indexOf(10);
-        const meta = JSON.parse(new TextDecoder().decode(plain.slice(0, nlIdx)));
-        const body = plain.slice(nlIdx + 1);
-        const area = el.querySelector(".decoded-area");
-
-        if (meta.kind === "text") {
-          const txt = new TextDecoder().decode(body);
-          area.innerHTML = `<div class="feed-text">${escapeHtml(txt)}</div>`;
-          const copyB = document.createElement("button");
-          copyB.className = "btn-secondary";
-          copyB.style.marginTop = "6px";
-          copyB.textContent = "📋 Копировать";
-          copyB.onclick = () => { navigator.clipboard.writeText(txt); showToast("Скопировано!"); };
-          area.appendChild(copyB);
-        } else {
-          const blob = new Blob([body], { type: meta.mime || "application/octet-stream" });
-          const url = URL.createObjectURL(blob);
-          area.innerHTML = `<a class="btn-primary" href="${url}" download="${escapeHtml(meta.name)}" style="text-decoration:none;display:inline-block;margin-top:6px;">⬇️ Скачать ${escapeHtml(meta.name)}</a>`;
-        }
-      } catch {
-        showToast("Неверный PIN или ошибка расшифровки!");
-      }
-    };
-
-    el.querySelector(".del-btn").onclick = async () => {
-      if (!$("cloudToken").value.trim()) return showToast("Для удаления нужен GitHub Token!");
-      const delRes = await ghFetch(`/contents/${encodeURIComponent(item.path)}`, {
-        method: "DELETE",
-        body: JSON.stringify({ message: "Delete item", sha: item.sha, branch: CLOUD_BRANCH }),
-      });
-      if (delRes.ok) {
-        el.remove();
-        showToast("Удалено");
-      }
-    };
-
-    feed.appendChild(el);
-  });
-  $("cloudStatus").textContent = `Найдено элементов: ${encItems.length}`;
-}
-
-$("cloudRefreshBtn").addEventListener("click", refreshCloudList);
-$("cloudSendTextBtn").addEventListener("click", () => {
-  const txt = $("cloudTextInput").value;
-  if (!txt.trim()) return;
-  uploadToCloud("note.txt", { kind: "text", name: "note.txt" }, new TextEncoder().encode(txt)).then(() => {
-    $("cloudTextInput").value = "";
-  });
-});
-
-$("cloudPickFileBtn").addEventListener("click", () => $("cloudFileInput").click());
-$("cloudFileInput").addEventListener("change", async (e) => {
-  const file = e.target.files[0];
-  if (!file) return;
-  const buf = new Uint8Array(await file.arrayBuffer());
-  uploadToCloud(file.name, { kind: "file", name: file.name, mime: file.type }, buf);
-  e.target.value = "";
-});
-
-const cloudDropZone = $("cloudDropZone");
-cloudDropZone.addEventListener("dragover", (e) => { e.preventDefault(); cloudDropZone.classList.add("dragover"); });
-cloudDropZone.addEventListener("dragleave", () => cloudDropZone.classList.remove("dragover"));
-cloudDropZone.addEventListener("drop", async (e) => {
+dropZone.addEventListener("dragleave", () => dropZone.classList.remove("dragover"));
+dropZone.addEventListener("drop", (e) => {
   e.preventDefault();
-  cloudDropZone.classList.remove("dragover");
-  const file = e.dataTransfer.files[0];
-  if (file) {
-    const buf = new Uint8Array(await file.arrayBuffer());
-    uploadToCloud(file.name, { kind: "file", name: file.name, mime: file.type }, buf);
+  dropZone.classList.remove("dragover");
+  if (e.dataTransfer.files.length) sendFiles(e.dataTransfer.files);
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    pollOnce(false);
   }
 });
+
+// Start initial room from ?room= or random 4-digit code
+const urlParams = new URLSearchParams(window.location.search);
+enterRoom(urlParams.get("room") || "");
