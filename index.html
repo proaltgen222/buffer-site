@@ -4,8 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Buffer — Быстрый обмен между телефоном и ПК</title>
-  <link rel="stylesheet" href="style.css?v=4" />
-  <script src="qrcode.min.js?v=4"></script>
+  <link rel="stylesheet" href="style.css?v=5" />
+  <script src="qrcode.min.js?v=5"></script>
 </head>
 <body>
   <div class="app">
@@ -18,11 +18,15 @@
         </div>
       </div>
       <div class="header-actions">
+        <div class="mode-switch" role="tablist">
+          <button class="mode-btn active" data-view="buffer" role="tab">⚡ Буфер</button>
+          <button class="mode-btn" data-view="gemini" role="tab">✨ Gemini</button>
+        </div>
         <button id="themeToggle" class="icon-btn" title="Сменить тему">🌓</button>
       </div>
     </header>
 
-    <main class="main-grid">
+    <main id="view-buffer" class="main-grid">
       <div class="card connection-card">
         <h2>Комната обмена</h2>
         <div class="status-badge" id="connStatus">
@@ -84,9 +88,36 @@
         </div>
       </div>
     </main>
+
+    <section id="view-gemini" class="gemini-panel hidden">
+      <div class="card gemini-config">
+        <div class="gemini-config-row">
+          <input type="text" id="geminiProxyUrl" placeholder="URL прокси (напр. https://твой-сайт.netlify.app/.netlify/functions/gemini)" />
+          <input type="password" id="geminiPin" placeholder="PIN (если задан)" style="max-width: 150px;" autocomplete="off" />
+          <select id="geminiModel" class="select-input">
+            <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+            <option value="gemini-2.5-pro">gemini-2.5-pro</option>
+            <option value="gemini-2.0-flash">gemini-2.0-flash</option>
+          </select>
+          <button type="button" id="geminiClearBtn" class="btn-secondary">Очистить чат</button>
+        </div>
+      </div>
+
+      <div class="card gemini-chat-card">
+        <div id="geminiMessages" class="gemini-messages">
+          <p class="empty-hint">Подключите Netlify-прокси сверху (или откройте сайт прямо на <code>*.netlify.app</code>) и задайте вопрос Gemini без VPN и входа в Google.</p>
+        </div>
+        <div class="send-text-box" style="margin-bottom:0;margin-top:12px;">
+          <textarea id="geminiInput" rows="3" placeholder="Спросите Gemini (Ctrl+Enter для отправки)..."></textarea>
+          <div class="send-actions">
+            <button type="button" id="geminiSendBtn" class="btn-primary">Отправить</button>
+          </div>
+        </div>
+      </div>
+    </section>
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="app.js?v=4"></script>
+  <script src="app.js?v=5"></script>
 </body>
 </html>
