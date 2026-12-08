@@ -278,12 +278,18 @@ async function handleNtfyMessage(msg) {
 async function pollOnce(initial = false) {
   if (!currentTopic) return false;
   const since = initial || !lastEventId ? "all" : lastEventId;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
   try {
     let res = await fetch(`${NTFY_BASE}/${currentTopic}/json?poll=1&since=${encodeURIComponent(since)}`, {
       cache: "no-store",
+      signal: controller.signal,
     });
     if (!res.ok && lastEventId) {
-      res = await fetch(`${NTFY_BASE}/${currentTopic}/json?poll=1&since=1h`, { cache: "no-store" });
+      res = await fetch(`${NTFY_BASE}/${currentTopic}/json?poll=1&since=1h`, {
+        cache: "no-store",
+        signal: controller.signal,
+      });
     }
     if (!res.ok) throw new Error("HTTP " + res.status);
 
@@ -308,6 +314,8 @@ async function pollOnce(initial = false) {
   } catch {
     setStatus("offline", "Нет связи с ntfy.sh");
     return false;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -601,4 +609,6 @@ document.addEventListener("visibilitychange", () => {
 
 // Start initial room from ?room= or random 4-digit code
 const urlParams = new URLSearchParams(window.location.search);
-enterRoom(urlParams.get("room") || "");
+enterRoom(urlParams.get("room") || "").catch((err) => {
+  setStatus("offline", "Ошибка: " + (err && err.message ? err.message : "неизвестная"));
+});
