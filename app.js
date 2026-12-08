@@ -585,6 +585,18 @@ $("refreshBtn").addEventListener("click", async () => {
 
 $("clearFeedBtn").addEventListener("click", clearFeedUI);
 
+$("cameraBtn").addEventListener("click", () => $("cameraInput").click());
+$("cameraInput").addEventListener("change", (e) => {
+  if (e.target.files.length) {
+    const files = Array.from(e.target.files).map((f) => {
+      const ext = (f.type && f.type.split("/")[1]) || "jpg";
+      return new File([f], `photo_${Date.now()}.${ext}`, { type: f.type || "image/jpeg" });
+    });
+    sendFiles(files);
+  }
+  e.target.value = "";
+});
+
 $("pickFileBtn").addEventListener("click", () => $("fileInput").click());
 $("fileInput").addEventListener("change", (e) => {
   if (e.target.files.length) sendFiles(e.target.files);
