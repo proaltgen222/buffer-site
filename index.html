@@ -4,8 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Buffer — Быстрый обмен между телефоном и ПК</title>
-  <link rel="stylesheet" href="style.css?v=2" />
-  <script src="qrcode.min.js?v=2"></script>
+  <link rel="stylesheet" href="style.css?v=3" />
+  <script src="qrcode.min.js?v=3"></script>
 </head>
 <body>
   <div class="app">
@@ -35,7 +35,6 @@
           <div class="code-row">
             <strong id="roomCode" class="big-code">----</strong>
             <button id="copyLinkBtn" class="btn-secondary" title="Копировать ссылку">Копировать ссылку</button>
-            <button id="newRoomBtn" class="btn-secondary" title="Создать новую комнату">Новая</button>
           </div>
           <div id="qrContainer" class="qr-box" title="Отсканируйте телефоном"></div>
           <p class="hint">Откройте сайт на другом устройстве и отсканируйте QR-код или введите этот же код ниже.</p>
@@ -44,7 +43,7 @@
         <div class="divider">или войти в комнату по коду</div>
 
         <div class="connect-form">
-          <input type="text" id="joinRoomInput" placeholder="Код (напр. 4829)" maxlength="32" />
+          <input type="text" id="joinRoomInput" placeholder="Код (4 цифры)" maxlength="32" inputmode="numeric" />
           <button id="joinRoomBtn" class="btn-primary">Войти</button>
         </div>
       </div>
@@ -63,7 +62,7 @@
         <div id="dropZone" class="drop-zone">
           <input type="file" id="fileInput" multiple hidden />
           <p>📁 Перетащите файлы сюда или <button type="button" id="pickFileBtn" class="link-btn">выберите</button></p>
-          <span class="hint">Шифруется в браузере (AES-256). Работает через обычный HTTPS. До 50 МБ.</span>
+          <span class="hint">Ctrl+V — отправить скриншот/файл, перетащите файл в любое место окна. До 50 МБ.</span>
         </div>
 
         <div id="progressWrap" class="progress-wrap hidden">
@@ -86,6 +85,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="app.js?v=2"></script>
+  <script src="app.js?v=3"></script>
 </body>
 </html>
