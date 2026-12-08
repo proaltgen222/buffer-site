@@ -671,3 +671,127 @@ const urlParams = new URLSearchParams(window.location.search);
 enterRoom(urlParams.get("room") || "").catch((err) => {
   setStatus("offline", "Ошибка: " + (err && err.message ? err.message : "неизвестная"));
 });
+
+// ==========================================
+// Gemini Proxy Chat (via Netlify Function)
+// ==========================================
+document.querySelectorAll(".mode-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".mode-btn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    const view = btn.dataset.view;
+    $("view-buffer").classList.toggle("hidden", view !== "buffer");
+    $("view-gemini").classList.toggle("hidden", view !== "gemini");
+  });
+});
+
+const defaultProxy = window.location.hostname.endsWith(".netlify.app")
+  ? "/.netlify/functions/gemini"
+  : localStorage.getItem("buffer_gemini_proxy") || "";
+$("geminiProxyUrl").value = defaultProxy;
+$("geminiProxyUrl").addEventListener("change", () => {
+  localStorage.setItem("buffer_gemini_proxy", $("geminiProxyUrl").value.trim());
+});
+
+const geminiHistory = [];
+
+function renderGeminiMsg(role, text) {
+  const box = $("geminiMessages");
+  const empty = box.querySelector(".empty-hint");
+  if (empty) empty.remove();
+
+  const el = document.createElement("div");
+  el.className = "gemini-msg " + role;
+  const label = role === "user" ? "Вы" : "Gemini";
+  el.innerHTML = `
+    <div class="gemini-msg-role"><span>${label}</span></div>
+    <div class="gemini-msg-text">${escapeHtml(text)}</div>
+  `;
+  if (role === "model") {
+    const actions = document.createElement("div");
+    actions.className = "feed-actions";
+    actions.style.marginTop = "8px";
+
+    const copyBtn = document.createElement("button");
+    copyBtn.className = "btn-secondary btn-small";
+    copyBtn.textContent = "📋 Копировать";
+    copyBtn.onclick = () => {
+      navigator.clipboard.writeText(text);
+      showToast("Скопировано!");
+    };
+
+    const toBufBtn = document.createElement("button");
+    toBufBtn.className = "btn-secondary btn-small";
+    toBufBtn.textContent = "⚡ В буфер комнаты";
+    toBufBtn.onclick = () => {
+      $("textInput").value = text;
+      sendText();
+    };
+
+    actions.appendChild(copyBtn);
+    actions.appendChild(toBufBtn);
+    el.appendChild(actions);
+  }
+  box.appendChild(el);
+  box.scrollTop = box.scrollHeight;
+}
+
+async function sendGemini() {
+  const prompt = $("geminiInput").value.trim();
+  const proxyUrl = $("geminiProxyUrl").value.trim();
+  if (!prompt) return;
+  if (!proxyUrl) {
+    showToast("Укажите URL Netlify-прокси!");
+    return;
+  }
+
+  const btn = $("geminiSendBtn");
+  btn.disabled = true;
+  $("geminiInput").value = "";
+  geminiHistory.push({ role: "user", parts: [{ text: prompt }] });
+  renderGeminiMsg("user", prompt);
+
+  try {
+    const headers = { "Content-Type": "application/json" };
+    const pin = $("geminiPin").value.trim();
+    if (pin) headers["X-Proxy-Pin"] = pin;
+
+    const res = await fetch(proxyUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: $("geminiModel").value,
+        contents: geminiHistory,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error((data.error && (data.error.message || data.error)) || "HTTP " + res.status);
+    }
+
+    const reply =
+      data.candidates &&
+      data.candidates[0] &&
+      data.candidates[0].content &&
+      data.candidates[0].content.parts
+        ? data.candidates[0].content.parts.map((p) => p.text || "").join("")
+        : "(Пустой ответ)";
+
+    geminiHistory.push({ role: "model", parts: [{ text: reply }] });
+    renderGeminiMsg("model", reply);
+  } catch (err) {
+    geminiHistory.pop();
+    renderGeminiMsg("model", "Ошибка: " + (err.message || err));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+$("geminiSendBtn").addEventListener("click", sendGemini);
+$("geminiInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) sendGemini();
+});
+$("geminiClearBtn").addEventListener("click", () => {
+  geminiHistory.length = 0;
+  $("geminiMessages").innerHTML = `<p class="empty-hint">Чат очищен.</p>`;
+});
