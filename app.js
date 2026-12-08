@@ -756,13 +756,21 @@ async function sendGemini() {
     const pin = $("geminiPin").value.trim();
     if (pin) headers["X-Proxy-Pin"] = pin;
 
+    const modelName = $("geminiModel").value;
+    const reqBody = {
+      model: modelName,
+      contents: geminiHistory,
+    };
+    if (modelName === "gemini-3.8-flash" || modelName === "gemini-3.5-flash") {
+      reqBody.generationConfig = {
+        thinkingConfig: { thinkingLevel: "LOW" },
+      };
+    }
+
     const res = await fetch(proxyUrl, {
       method: "POST",
       headers,
-      body: JSON.stringify({
-        model: $("geminiModel").value,
-        contents: geminiHistory,
-      }),
+      body: JSON.stringify(reqBody),
     });
     const data = await res.json();
     if (!res.ok) {
