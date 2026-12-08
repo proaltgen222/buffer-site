@@ -58,6 +58,9 @@ export async function handler(event) {
   if (body.systemInstruction) {
     payload.systemInstruction = body.systemInstruction;
   }
+  if (body.generationConfig) {
+    payload.generationConfig = body.generationConfig;
+  }
 
   try {
     const upstream = await fetch(
