@@ -4,8 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Buffer — Быстрый обмен между телефоном и ПК</title>
-  <link rel="stylesheet" href="style.css?v=3" />
-  <script src="qrcode.min.js?v=3"></script>
+  <link rel="stylesheet" href="style.css?v=4" />
+  <script src="qrcode.min.js?v=4"></script>
 </head>
 <body>
   <div class="app">
@@ -54,13 +54,15 @@
         <div class="send-text-box">
           <textarea id="textInput" rows="3" placeholder="Вставьте текст, ссылку или код (Ctrl+Enter для отправки)..."></textarea>
           <div class="send-actions">
-            <button id="pasteBtn" class="btn-secondary">📋 Вставить</button>
-            <button id="sendTextBtn" class="btn-primary">Отправить текст</button>
+            <button type="button" id="cameraBtn" class="btn-secondary" title="Сделать фото камерой и сразу отправить">📷 Фото</button>
+            <button type="button" id="pasteBtn" class="btn-secondary">📋 Вставить</button>
+            <button type="button" id="sendTextBtn" class="btn-primary">Отправить текст</button>
           </div>
         </div>
 
         <div id="dropZone" class="drop-zone">
           <input type="file" id="fileInput" multiple hidden />
+          <input type="file" id="cameraInput" accept="image/*" capture="environment" hidden />
           <p>📁 Перетащите файлы сюда или <button type="button" id="pickFileBtn" class="link-btn">выберите</button></p>
           <span class="hint">Ctrl+V — отправить скриншот/файл, перетащите файл в любое место окна. До 50 МБ.</span>
         </div>
@@ -85,6 +87,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="app.js?v=3"></script>
+  <script src="app.js?v=4"></script>
 </body>
 </html>
