@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Buffer — Быстрый обмен между телефоном и ПК</title>
+  <link rel="stylesheet" href="style.css" />
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <span class="logo">⚡</span>
+        <div>
+          <h1>Buffer</h1>
+          <p class="subtitle">Быстрый обмен текстом и файлами</p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button id="themeToggle" class="icon-btn" title="Сменить тему">🌓</button>
+        <button id="clearSessionBtn" class="btn-danger-outline" title="Удалить токен и ключи из браузера">Выйти / Очистить</button>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="p2p" role="tab">📡 P2P Прямой обмен (Без входа)</button>
+      <button class="tab" data-tab="cloud" role="tab">☁️ Облако GitHub (С PIN-шифрованием)</button>
+    </nav>
+
+    <!-- P2P TAB -->
+    <section id="tab-p2p" class="panel active">
+      <div class="p2p-grid">
+        <div class="card connection-card">
+          <h2>Подключение устройств</h2>
+          <div class="status-badge" id="p2pStatus">
+            <span class="dot offline"></span>
+            <span id="p2pStatusText">Инициализация...</span>
+          </div>
+
+          <div class="my-code-box">
+            <span class="label">Код этого устройства:</span>
+            <div class="code-row">
+              <strong id="myPeerCode" class="big-code">----</strong>
+              <button id="copyMyCodeBtn" class="btn-secondary" title="Копировать ссылку">Копировать ссылку</button>
+            </div>
+            <div id="qrContainer" class="qr-box" title="Отсканируйте телефоном"></div>
+            <p class="hint">Откройте этот сайт на телефоне и отсканируйте QR-код или введите 4-значный код ниже.</p>
+          </div>
+
+          <div class="divider">или подключиться к другому устройству</div>
+
+          <div class="connect-form">
+            <input type="text" id="remotePeerInput" placeholder="Код (напр. 4829)" maxlength="12" inputmode="numeric" />
+            <button id="connectPeerBtn" class="btn-primary">Подключиться</button>
+          </div>
+          <div id="connectedPeersList" class="peers-list"></div>
+        </div>
+
+        <div class="card transfer-card">
+          <h2>Отправить текст или файл</h2>
+
+          <div class="send-text-box">
+            <textarea id="p2pTextInput" rows="3" placeholder="Вставьте текст, ссылку или код (Ctrl+Enter для отправки)..."></textarea>
+            <div class="send-actions">
+              <button id="p2pPasteBtn" class="btn-secondary">📋 Вставить из буфера</button>
+              <button id="p2pSendTextBtn" class="btn-primary" disabled>Отправить текст</button>
+            </div>
+          </div>
+
+          <div id="p2pDropZone" class="drop-zone">
+            <input type="file" id="p2pFileInput" multiple hidden />
+            <p>📁 Перетащите файлы сюда или <button type="button" id="p2pPickFileBtn" class="link-btn">выберите</button></p>
+            <span class="hint">Передача идёт напрямую между устройствами без сохранения на сервере</span>
+          </div>
+
+          <div id="p2pProgressWrap" class="progress-wrap hidden">
+            <div class="progress-label"><span id="p2pProgressText">Отправка...</span><span id="p2pProgressPct">0%</span></div>
+            <div class="progress-bar"><div id="p2pProgressFill" class="progress-fill"></div></div>
+          </div>
+
+          <h3>Полученные и отправленные</h3>
+          <div id="p2pFeed" class="feed">
+            <p class="empty-hint">Пока пусто. Подключите второе устройство и отправьте текст или файл.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CLOUD TAB -->
+    <section id="tab-cloud" class="panel">
+      <div class="cloud-grid">
+        <div class="card">
+          <h2>Настройки облака</h2>
+          <p class="hint">Данные шифруются в браузере (AES-256-GCM) вашим PIN-кодом перед отправкой на GitHub. На учебном ПК достаточно ввести только PIN для чтения.</p>
+
+          <div class="form-group">
+            <label for="cloudPin">PIN / Пароль шифрования</label>
+            <input type="password" id="cloudPin" placeholder="Придумайте PIN (напр. 1234)" autocomplete="off" />
+          </div>
+
+          <div class="form-group">
+            <label for="cloudRepo">Репозиторий (owner/repo)</label>
+            <input type="text" id="cloudRepo" placeholder="proaltgen222/buffer-site" />
+          </div>
+
+          <div class="form-group">
+            <label for="cloudToken">GitHub Token (нужен только для загрузки/удаления)</label>
+            <input type="password" id="cloudToken" placeholder="ghp_... (необязательно для скачивания)" autocomplete="off" />
+            <label class="checkbox-row">
+              <input type="checkbox" id="rememberToken" />
+              <span>Запомнить токен в этом браузере (не включайте на чужом ПК!)</span>
+            </label>
+          </div>
+
+          <div class="send-actions">
+            <button id="cloudRefreshBtn" class="btn-primary">🔄 Обновить список</button>
+          </div>
+          <p id="cloudStatus" class="status-msg"></p>
+        </div>
+
+        <div class="card">
+          <h2>Загрузить в облако</h2>
+          <div class="send-text-box">
+            <textarea id="cloudTextInput" rows="3" placeholder="Текст или ссылка для сохранения в облако..."></textarea>
+            <div class="send-actions">
+              <button id="cloudSendTextBtn" class="btn-primary">☁️ Сохранить текст</button>
+            </div>
+          </div>
+
+          <div id="cloudDropZone" class="drop-zone">
+            <input type="file" id="cloudFileInput" hidden />
+            <p>📁 Перетащите файл сюда или <button type="button" id="cloudPickFileBtn" class="link-btn">выберите</button></p>
+            <span class="hint">Макс. размер файла ~20 МБ (лимит GitHub API)</span>
+          </div>
+
+          <h3>Содержимое облака</h3>
+          <div id="cloudFeed" class="feed">
+            <p class="empty-hint">Нажмите «Обновить список», чтобы загрузить элементы из облака.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="app.js"></script>
+</body>
+</html>
