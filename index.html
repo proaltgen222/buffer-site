@@ -4,8 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Buffer — Быстрый обмен между телефоном и ПК</title>
-  <link rel="stylesheet" href="style.css?v=12" />
-  <script src="qrcode.min.js?v=12"></script>
+  <link rel="stylesheet" href="style.css?v=13" />
+  <script src="qrcode.min.js?v=13"></script>
 </head>
 <body>
   <div class="app">
@@ -92,22 +92,30 @@
     <section id="view-gemini" class="gemini-panel hidden">
       <div class="card gemini-config">
         <div class="gemini-config-row">
-          <input type="text" id="geminiProxyUrl" placeholder="URL прокси (напр. https://твой-сайт.netlify.app/.netlify/functions/gemini)" />
-          <input type="password" id="geminiPin" placeholder="PIN (если задан)" style="max-width: 150px;" autocomplete="off" />
+          <input type="password" id="geminiPin" placeholder="PIN (1337)" style="max-width: 140px;" autocomplete="off" />
           <select id="geminiModel" class="select-input">
             <option value="gemini-3.5-flash">gemini-3.5-flash</option>
           </select>
+          <button type="button" id="geminiSettingsToggle" class="icon-btn" title="Настройки прокси URL">⚙️</button>
           <button type="button" id="geminiClearBtn" class="btn-secondary">Очистить чат</button>
+        </div>
+        <div id="geminiProxyRow" class="gemini-proxy-row hidden">
+          <input type="text" id="geminiProxyUrl" placeholder="URL прокси (напр. https://buffer-site.netlify.app/.netlify/functions/gemini)" />
         </div>
       </div>
 
-      <div class="card gemini-chat-card">
+      <div id="geminiChatCard" class="card gemini-chat-card">
         <div id="geminiMessages" class="gemini-messages">
-          <p class="empty-hint">Подключите Netlify-прокси сверху (или откройте сайт прямо на <code>*.netlify.app</code>) и задайте вопрос Gemini без VPN и входа в Google.</p>
+          <p class="empty-hint">Задайте вопрос, вставьте скриншот (Ctrl+V), загрузите фото/PDF или нажмите «✨ В Gemini» у фото в Буфере.</p>
         </div>
+        <div id="geminiAttachments" class="gemini-attachments hidden"></div>
+        <input type="file" id="geminiFileInput" accept="image/*,application/pdf" multiple hidden />
+        <input type="file" id="geminiCameraInput" accept="image/*" capture="environment" hidden />
         <div class="send-text-box" style="margin-bottom:0;margin-top:12px;">
-          <textarea id="geminiInput" rows="3" placeholder="Спросите Gemini (Ctrl+Enter для отправки)..."></textarea>
+          <textarea id="geminiInput" rows="3" placeholder="Вопрос, или вставьте картинку через Ctrl+V (Ctrl+Enter — отправить)..."></textarea>
           <div class="send-actions">
+            <button type="button" id="geminiCameraBtn" class="btn-secondary" title="Сфотографировать и прикрепить">📷</button>
+            <button type="button" id="geminiAttachBtn" class="btn-secondary" title="Прикрепить картинку или PDF">📎 Фото / PDF</button>
             <button type="button" id="geminiSendBtn" class="btn-primary">Отправить</button>
           </div>
         </div>
@@ -116,6 +124,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="app.js?v=12"></script>
+  <script src="app.js?v=13"></script>
 </body>
 </html>
