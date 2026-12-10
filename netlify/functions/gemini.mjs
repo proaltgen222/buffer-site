@@ -5,11 +5,11 @@ const CORS_HEADERS = {
 };
 
 function getEnv(name) {
-  return (
-    (globalThis.Netlify && Netlify.env && Netlify.env.get(name)) ||
+  const val =
     (typeof process !== "undefined" && process.env && process.env[name]) ||
-    ""
-  );
+    (globalThis.Netlify && Netlify.env && Netlify.env.get(name)) ||
+    "";
+  return String(val).trim();
 }
 
 function jsonResponse(data, status = 200) {
