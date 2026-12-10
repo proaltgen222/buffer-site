@@ -4,8 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Buffer — Быстрый обмен между телефоном и ПК</title>
-  <link rel="stylesheet" href="style.css?v=9" />
-  <script src="qrcode.min.js?v=9"></script>
+  <link rel="stylesheet" href="style.css?v=10" />
+  <script src="qrcode.min.js?v=10"></script>
 </head>
 <body>
   <div class="app">
@@ -41,7 +41,7 @@
             <button id="copyLinkBtn" class="btn-secondary" title="Копировать ссылку">Копировать ссылку</button>
           </div>
           <div id="qrContainer" class="qr-box" title="Отсканируйте телефоном"></div>
-          <p class="hint">Откройте сайт на другом устройстве и отсканируйте QR-код или введите этот же код ниже.</p>
+          <p class="hint">Откройте сайт на другом устройстве и отсканируйте QR-код или введите этот же код ниже. Код не сохраняется в истории браузера. Сообщения автоматически скрываются через 10 мин.</p>
         </div>
 
         <div class="divider">или войти в комнату по коду</div>
@@ -80,7 +80,7 @@
           <h3>В этой комнате</h3>
           <div class="feed-header-actions">
             <button id="refreshBtn" class="btn-secondary btn-small" title="Проверить новые сообщения">🔄 Обновить</button>
-            <button id="clearFeedBtn" class="btn-secondary btn-small" title="Очистить список на экране">Очистить экран</button>
+            <button id="clearFeedBtn" class="btn-secondary btn-small" title="Стереть историю комнаты для всех и сменить код">🔥 Стереть комнату</button>
           </div>
         </div>
         <div id="feed" class="feed">
@@ -95,9 +95,11 @@
           <input type="text" id="geminiProxyUrl" placeholder="URL прокси (напр. https://твой-сайт.netlify.app/.netlify/functions/gemini)" />
           <input type="password" id="geminiPin" placeholder="PIN (если задан)" style="max-width: 150px;" autocomplete="off" />
           <select id="geminiModel" class="select-input">
-            <option value="gemini-4-hydrogen">gemini-4-hydrogen (новая, быстрая)</option>
-            <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (стабильная)</option>
+            <option value="gemini-3-flash-preview">gemini-3-flash-preview (быстрая, умная)</option>
+            <option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview (Pro, сложные задачи)</option>
+            <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
             <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+            <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (резерв, лёгкая)</option>
           </select>
           <button type="button" id="geminiClearBtn" class="btn-secondary">Очистить чат</button>
         </div>
@@ -118,6 +120,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="app.js?v=9"></script>
+  <script src="app.js?v=10"></script>
 </body>
 </html>
