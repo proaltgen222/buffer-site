@@ -806,16 +806,16 @@ document.querySelectorAll(".mode-btn").forEach((btn) => {
 });
 
 const savedProxy = localStorage.getItem("buffer_gemini_proxy");
-const OLD_DEFAULT_PROXY = "https://buffer-site.netlify.app/.netlify/functions/gemini";
-const NEW_DEFAULT_PROXY = "https://buffer-site.netlify.app/api/gemini";
+const OLD_EDGE_PROXY = "https://buffer-site.netlify.app/api/gemini";
+const WORKING_PROXY = "https://buffer-site.netlify.app/.netlify/functions/gemini";
 const defaultProxy = window.location.hostname.endsWith(".netlify.app")
-  ? "/api/gemini"
-  : !savedProxy || savedProxy === OLD_DEFAULT_PROXY
-  ? NEW_DEFAULT_PROXY
+  ? "/.netlify/functions/gemini"
+  : !savedProxy || savedProxy === OLD_EDGE_PROXY
+  ? WORKING_PROXY
   : savedProxy;
 $("geminiProxyUrl").value = defaultProxy;
-if (savedProxy === OLD_DEFAULT_PROXY) {
-  localStorage.setItem("buffer_gemini_proxy", NEW_DEFAULT_PROXY);
+if (savedProxy === OLD_EDGE_PROXY) {
+  localStorage.setItem("buffer_gemini_proxy", WORKING_PROXY);
 }
 $("geminiProxyUrl").addEventListener("change", () => {
   localStorage.setItem("buffer_gemini_proxy", $("geminiProxyUrl").value.trim());
@@ -1274,6 +1274,9 @@ async function sendGemini() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         const errMsg = (data.error && (data.error.message || data.error)) || "HTTP " + res.status;
+        if (res.status === 502 || res.status === 504) {
+          throw new Error("Таймаут прокси (>30с на бесплатном Netlify). Попробуйте попросить ответ короче или разбить задачу на шаги.");
+        }
         if (res.status === 503 || res.status === 429) {
           throw new Error(`${errMsg} — попробуйте повторить запрос через пару секунд.`);
         }
