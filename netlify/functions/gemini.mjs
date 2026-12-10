@@ -24,7 +24,8 @@ export default async (req) => {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
 
-  const apiKey = getEnv("GEMINI_API_KEY") || getEnv("aistudio");
+  const keyCandidates = [getEnv("aistudio"), getEnv("GEMINI_API_KEY")];
+  const apiKey = keyCandidates.find((k) => k.startsWith("AIza")) || keyCandidates.find(Boolean) || "";
   if (!apiKey) {
     return jsonResponse({ error: "GEMINI_API_KEY is not configured on Netlify" }, 500);
   }
