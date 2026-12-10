@@ -805,10 +805,18 @@ document.querySelectorAll(".mode-btn").forEach((btn) => {
   btn.addEventListener("click", () => switchView(btn.dataset.view));
 });
 
+const savedProxy = localStorage.getItem("buffer_gemini_proxy");
+const OLD_DEFAULT_PROXY = "https://buffer-site.netlify.app/.netlify/functions/gemini";
+const NEW_DEFAULT_PROXY = "https://buffer-site.netlify.app/api/gemini";
 const defaultProxy = window.location.hostname.endsWith(".netlify.app")
-  ? "/.netlify/functions/gemini"
-  : localStorage.getItem("buffer_gemini_proxy") || "https://buffer-site.netlify.app/.netlify/functions/gemini";
+  ? "/api/gemini"
+  : !savedProxy || savedProxy === OLD_DEFAULT_PROXY
+  ? NEW_DEFAULT_PROXY
+  : savedProxy;
 $("geminiProxyUrl").value = defaultProxy;
+if (savedProxy === OLD_DEFAULT_PROXY) {
+  localStorage.setItem("buffer_gemini_proxy", NEW_DEFAULT_PROXY);
+}
 $("geminiProxyUrl").addEventListener("change", () => {
   localStorage.setItem("buffer_gemini_proxy", $("geminiProxyUrl").value.trim());
 });
@@ -957,6 +965,10 @@ async function addGeminiFiles(fileList) {
 
 function renderMarkdownSafe(src) {
   let escaped = escapeHtml(src || "");
+  const fenceCount = (escaped.match(/```/g) || []).length;
+  if (fenceCount % 2 === 1) {
+    escaped += "\n```";
+  }
   const codeBlocks = [];
 
   escaped = escaped.replace(/```([a-zA-Z0-9_-]*)\r?\n([\s\S]*?)```/g, (_, lang, code) => {
@@ -1025,7 +1037,7 @@ function renderMarkdownSafe(src) {
   }
   closeList();
 
-  let html = out.join("\n").replace(/(<p>.*?<\/p>\n?)+/g, (m) => m);
+  let html = out.join("\n");
   html = html.replace(/@@CODEBLOCK_(\d+)@@/g, (_, idx) => codeBlocks[Number(idx)] || "");
   return html;
 }
@@ -1164,7 +1176,7 @@ async function sendGemini() {
 
   pruneOldHistoryAttachments();
 
-  const modelEl = createGeminiMsgEl("model", "...");
+  const modelEl = createGeminiMsgEl("model", "⏳ Gemini думает...");
   const textEl = modelEl.querySelector(".gemini-msg-text");
   const box = $("geminiMessages");
 
@@ -1201,6 +1213,7 @@ async function sendGemini() {
       const decoder = new TextDecoder();
       let buffer = "";
       let fullReply = "";
+      let lastRender = 0;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -1216,6 +1229,16 @@ async function sendGemini() {
           if (!jsonStr || jsonStr === "[DONE]") continue;
           try {
             const chunk = JSON.parse(jsonStr);
+            if (chunk.proxyError) {
+              let msg = `HTTP ${chunk.proxyError.status}`;
+              try {
+                const parsed = JSON.parse(chunk.proxyError.body);
+                if (parsed.error && parsed.error.message) msg = parsed.error.message;
+              } catch {
+                if (chunk.proxyError.body) msg = chunk.proxyError.body;
+              }
+              throw new Error(msg);
+            }
             const parts =
               chunk.candidates &&
               chunk.candidates[0] &&
@@ -1228,18 +1251,23 @@ async function sendGemini() {
                 fullReply += p.text;
               }
             }
-            if (fullReply) {
+            const now = Date.now();
+            if (fullReply && now - lastRender >= 80) {
+              lastRender = now;
               textEl.innerHTML = renderMarkdownSafe(fullReply);
               box.scrollTop = box.scrollHeight;
             }
-          } catch {
-            // Ignore partial JSON
+          } catch (err) {
+            if (err && err.message && !/JSON/i.test(err.message)) {
+              throw err;
+            }
           }
         }
       }
 
       if (!fullReply) fullReply = "(Пустой ответ)";
       textEl.innerHTML = renderMarkdownSafe(fullReply);
+      box.scrollTop = box.scrollHeight;
       geminiHistory.push({ role: "model", parts: [{ text: fullReply }] });
       attachGeminiActions(modelEl, () => fullReply);
     } else {
