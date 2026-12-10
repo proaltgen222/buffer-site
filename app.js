@@ -7,8 +7,7 @@ const MAX_INLINE_B64 = 2400; // bytes of encrypted payload sent inline via POST
 const SINGLE_PUT_LIMIT = 14 * 1024 * 1024; // 14 MB (ntfy.sh max attachment is 15 MB)
 const CHUNK_SIZE = 10 * 1024 * 1024; // 10 MB per chunk for files > 14 MB
 const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50 MB max file size
-const HISTORY_TTL_MS = 10 * 60 * 1000; // 10 minutes history TTL
-const INITIAL_SINCE = "10m";
+const INITIAL_SINCE = "all";
 
 const senderId = Math.random().toString(36).slice(2, 10);
 
@@ -257,7 +256,7 @@ async function handleNtfyMessage(msg) {
     }
 
     const itemTs = meta.ts || (msg.time ? msg.time * 1000 : Date.now());
-    if (itemTs <= roomWipedAt || Date.now() - itemTs > HISTORY_TTL_MS + 60000) {
+    if (roomWipedAt && itemTs <= roomWipedAt) {
       return;
     }
 
@@ -346,10 +345,9 @@ async function pollOnce(initial = false) {
       }
     }
 
-    const cutoff = Date.now() - HISTORY_TTL_MS - 60000;
     for (const obj of msgs) {
       const msgMs = obj.time ? obj.time * 1000 : Date.now();
-      if (msgMs < cutoff || (roomWipedAt && msgMs <= roomWipedAt - 2000)) {
+      if (roomWipedAt && msgMs <= roomWipedAt - 2000) {
         if (obj.id) {
           seenIds.add(obj.id);
           lastEventId = obj.id;
