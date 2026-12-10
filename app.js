@@ -7,6 +7,8 @@ const MAX_INLINE_B64 = 2400; // bytes of encrypted payload sent inline via POST
 const SINGLE_PUT_LIMIT = 14 * 1024 * 1024; // 14 MB (ntfy.sh max attachment is 15 MB)
 const CHUNK_SIZE = 10 * 1024 * 1024; // 10 MB per chunk for files > 14 MB
 const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50 MB max file size
+const HISTORY_TTL_MS = 10 * 60 * 1000; // 10 minutes history TTL
+const INITIAL_SINCE = "10m";
 
 const senderId = Math.random().toString(36).slice(2, 10);
 
@@ -16,8 +18,13 @@ let eventSource = null;
 let pollTimer = null;
 let isPollingMode = false;
 let lastEventId = null;
+let roomWipedAt = 0;
 const seenIds = new Set();
 const chunkBuffers = new Map(); // fileId -> { meta, parts: Map<idx, Uint8Array>, total }
+
+function getRoomShareUrl() {
+  return window.location.origin + window.location.pathname + "?room=" + encodeURIComponent(currentRoom);
+}
 
 // ---------- UI Helpers ----------
 const $ = (id) => document.getElementById(id);
@@ -240,6 +247,20 @@ async function handleNtfyMessage(msg) {
     const { meta, body } = await decryptAndUnpack(packed, currentRoom);
     const isMine = meta.senderId === senderId;
 
+    if (meta.kind === "wipe") {
+      roomWipedAt = Math.max(roomWipedAt, meta.ts || (msg.time ? msg.time * 1000 : Date.now()));
+      chunkBuffers.clear();
+      setProgress(false);
+      clearFeedUI();
+      if (!isMine) showToast("История комнаты очищена");
+      return;
+    }
+
+    const itemTs = meta.ts || (msg.time ? msg.time * 1000 : Date.now());
+    if (itemTs <= roomWipedAt || Date.now() - itemTs > HISTORY_TTL_MS + 60000) {
+      return;
+    }
+
     if (meta.kind === "text") {
       const text = new TextDecoder().decode(body);
       addFeedItem({ kind: "text", text, isMine, ts: meta.ts });
@@ -277,7 +298,7 @@ async function handleNtfyMessage(msg) {
 
 async function pollOnce(initial = false) {
   if (!currentTopic) return false;
-  const since = initial || !lastEventId ? "all" : lastEventId;
+  const since = initial || !lastEventId ? INITIAL_SINCE : lastEventId;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
   try {
@@ -286,7 +307,7 @@ async function pollOnce(initial = false) {
       signal: controller.signal,
     });
     if (!res.ok && lastEventId) {
-      res = await fetch(`${NTFY_BASE}/${currentTopic}/json?poll=1&since=1h`, {
+      res = await fetch(`${NTFY_BASE}/${currentTopic}/json?poll=1&since=${INITIAL_SINCE}`, {
         cache: "no-store",
         signal: controller.signal,
       });
@@ -295,18 +316,49 @@ async function pollOnce(initial = false) {
 
     const text = await res.text();
     const lines = text.split("\n");
+    const msgs = [];
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed) continue;
       try {
         const obj = JSON.parse(trimmed);
         if (obj.event === "message") {
-          await handleNtfyMessage(obj);
+          msgs.push(obj);
         }
       } catch {
         // Ignore malformed line
       }
     }
+
+    if (initial && msgs.length > 0) {
+      for (const obj of msgs) {
+        if (typeof obj.message === "string" && obj.message.startsWith("enc:")) {
+          try {
+            const packed = base64ToBytes(obj.message.slice(4));
+            const { meta } = await decryptAndUnpack(packed, currentRoom);
+            if (meta && meta.kind === "wipe") {
+              roomWipedAt = Math.max(roomWipedAt, meta.ts || (obj.time ? obj.time * 1000 : 0));
+            }
+          } catch {
+            // Ignore undecryptable message
+          }
+        }
+      }
+    }
+
+    const cutoff = Date.now() - HISTORY_TTL_MS - 60000;
+    for (const obj of msgs) {
+      const msgMs = obj.time ? obj.time * 1000 : Date.now();
+      if (msgMs < cutoff || (roomWipedAt && msgMs <= roomWipedAt - 2000)) {
+        if (obj.id) {
+          seenIds.add(obj.id);
+          lastEventId = obj.id;
+        }
+        continue;
+      }
+      await handleNtfyMessage(obj);
+    }
+
     if (isPollingMode) {
       setStatus("online", "Подключено (HTTPS опрос)");
     }
@@ -330,7 +382,7 @@ function openSSE() {
     eventSource.close();
     eventSource = null;
   }
-  const since = lastEventId || "all";
+  const since = lastEventId || INITIAL_SINCE;
   eventSource = new EventSource(`${NTFY_BASE}/${currentTopic}/sse?since=${encodeURIComponent(since)}`);
 
   eventSource.onopen = () => {
@@ -377,18 +429,15 @@ async function enterRoom(rawCode) {
     pollTimer = null;
   }
   isPollingMode = false;
+  roomWipedAt = 0;
   seenIds.clear();
   lastEventId = null;
   chunkBuffers.clear();
   clearFeedUI();
 
-  const url = new URL(window.location.href);
-  url.search = "?room=" + encodeURIComponent(code);
-  history.replaceState(null, "", url.toString());
-
   $("roomCode").textContent = code;
   $("joinRoomInput").value = "";
-  renderQR(url.toString());
+  renderQR(getRoomShareUrl());
 
   setStatus("connecting", "Подключение по HTTPS...");
   currentTopic = await deriveTopic(code);
@@ -541,9 +590,26 @@ async function sendFiles(fileList) {
 
 // ---------- Event Listeners ----------
 $("copyLinkBtn").addEventListener("click", () => {
-  navigator.clipboard.writeText(window.location.href);
+  navigator.clipboard.writeText(getRoomShareUrl());
   showToast("Ссылка скопирована!");
 });
+
+async function wipeRoom() {
+  if (!currentTopic) return;
+  const ts = Date.now();
+  try {
+    const encrypted = await packAndEncrypt({ kind: "wipe", senderId, ts }, new Uint8Array(0), currentRoom);
+    await fetch(`${NTFY_BASE}/${currentTopic}`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain; charset=utf-8" },
+      body: "enc:" + bytesToBase64(encrypted),
+    });
+  } catch {
+    // Even if wipe broadcast fails, still rotate local room
+  }
+  await enterRoom("");
+  showToast("Комната стёрта, создан новый код");
+}
 
 $("joinRoomInput").addEventListener("input", (e) => {
   const val = e.target.value.trim();
@@ -583,7 +649,7 @@ $("refreshBtn").addEventListener("click", async () => {
   if (ok) showToast("Список обновлён");
 });
 
-$("clearFeedBtn").addEventListener("click", clearFeedUI);
+$("clearFeedBtn").addEventListener("click", wipeRoom);
 
 $("cameraBtn").addEventListener("click", () => $("cameraInput").click());
 $("cameraInput").addEventListener("change", (e) => {
@@ -606,21 +672,25 @@ $("fileInput").addEventListener("change", (e) => {
 const dropZone = $("dropZone");
 let dragCounter = 0;
 document.addEventListener("dragenter", (e) => {
+  if ($("view-buffer").classList.contains("hidden")) return;
   if (e.dataTransfer && Array.from(e.dataTransfer.types).includes("Files")) {
     dragCounter++;
     dropZone.classList.add("dragover");
   }
 });
 document.addEventListener("dragleave", () => {
+  if ($("view-buffer").classList.contains("hidden")) return;
   dragCounter = Math.max(0, dragCounter - 1);
   if (dragCounter === 0) dropZone.classList.remove("dragover");
 });
 document.addEventListener("dragover", (e) => {
+  if ($("view-buffer").classList.contains("hidden")) return;
   if (e.dataTransfer && Array.from(e.dataTransfer.types).includes("Files")) {
     e.preventDefault();
   }
 });
 document.addEventListener("drop", (e) => {
+  if ($("view-buffer").classList.contains("hidden")) return;
   if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
     e.preventDefault();
     dragCounter = 0;
@@ -630,6 +700,8 @@ document.addEventListener("drop", (e) => {
 });
 
 document.addEventListener("paste", (e) => {
+  if (!$("view-gemini").classList.contains("hidden")) return;
+
   const items = e.clipboardData && e.clipboardData.items ? Array.from(e.clipboardData.items) : [];
   const fileItems = items.filter((it) => it.kind === "file");
   if (fileItems.length > 0) {
@@ -649,7 +721,13 @@ document.addEventListener("paste", (e) => {
   }
 
   const active = document.activeElement;
-  if (active !== $("textInput") && active !== $("joinRoomInput")) {
+  const isEditable =
+    active &&
+    (active.tagName === "INPUT" ||
+      active.tagName === "TEXTAREA" ||
+      active.tagName === "SELECT" ||
+      active.isContentEditable);
+  if (!isEditable) {
     const txt = e.clipboardData && e.clipboardData.getData("text/plain");
     if (txt) {
       e.preventDefault();
@@ -666,9 +744,13 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
-// Start initial room from ?room= or random 4-digit code
+// Start initial room from ?room= or random 4-digit code, stripping ?room= from URL bar
 const urlParams = new URLSearchParams(window.location.search);
-enterRoom(urlParams.get("room") || "").catch((err) => {
+const initialRoom = urlParams.get("room") || "";
+if (window.location.search) {
+  history.replaceState(null, "", window.location.pathname);
+}
+enterRoom(initialRoom).catch((err) => {
   setStatus("offline", "Ошибка: " + (err && err.message ? err.message : "неизвестная"));
 });
 
@@ -695,7 +777,7 @@ $("geminiProxyUrl").addEventListener("change", () => {
 
 const geminiHistory = [];
 
-function renderGeminiMsg(role, text) {
+function createGeminiMsgEl(role, text) {
   const box = $("geminiMessages");
   const empty = box.querySelector(".empty-hint");
   if (empty) empty.remove();
@@ -705,35 +787,45 @@ function renderGeminiMsg(role, text) {
   const label = role === "user" ? "Вы" : "Gemini";
   el.innerHTML = `
     <div class="gemini-msg-role"><span>${label}</span></div>
-    <div class="gemini-msg-text">${escapeHtml(text)}</div>
+    <div class="gemini-msg-text"></div>
   `;
-  if (role === "model") {
-    const actions = document.createElement("div");
-    actions.className = "feed-actions";
-    actions.style.marginTop = "8px";
-
-    const copyBtn = document.createElement("button");
-    copyBtn.className = "btn-secondary btn-small";
-    copyBtn.textContent = "📋 Копировать";
-    copyBtn.onclick = () => {
-      navigator.clipboard.writeText(text);
-      showToast("Скопировано!");
-    };
-
-    const toBufBtn = document.createElement("button");
-    toBufBtn.className = "btn-secondary btn-small";
-    toBufBtn.textContent = "⚡ В буфер комнаты";
-    toBufBtn.onclick = () => {
-      $("textInput").value = text;
-      sendText();
-    };
-
-    actions.appendChild(copyBtn);
-    actions.appendChild(toBufBtn);
-    el.appendChild(actions);
-  }
+  el.querySelector(".gemini-msg-text").textContent = text;
   box.appendChild(el);
   box.scrollTop = box.scrollHeight;
+  return el;
+}
+
+function attachGeminiActions(el, getText) {
+  const actions = document.createElement("div");
+  actions.className = "feed-actions";
+  actions.style.marginTop = "8px";
+
+  const copyBtn = document.createElement("button");
+  copyBtn.className = "btn-secondary btn-small";
+  copyBtn.textContent = "📋 Копировать";
+  copyBtn.onclick = () => {
+    navigator.clipboard.writeText(getText());
+    showToast("Скопировано!");
+  };
+
+  const toBufBtn = document.createElement("button");
+  toBufBtn.className = "btn-secondary btn-small";
+  toBufBtn.textContent = "⚡ В буфер комнаты";
+  toBufBtn.onclick = () => {
+    $("textInput").value = getText();
+    sendText();
+  };
+
+  actions.appendChild(copyBtn);
+  actions.appendChild(toBufBtn);
+  el.appendChild(actions);
+}
+
+function renderGeminiMsg(role, text) {
+  const el = createGeminiMsgEl(role, text);
+  if (role === "model") {
+    attachGeminiActions(el, () => text);
+  }
 }
 
 async function sendGemini() {
@@ -751,6 +843,10 @@ async function sendGemini() {
   geminiHistory.push({ role: "user", parts: [{ text: prompt }] });
   renderGeminiMsg("user", prompt);
 
+  const modelEl = createGeminiMsgEl("model", "...");
+  const textEl = modelEl.querySelector(".gemini-msg-text");
+  const box = $("geminiMessages");
+
   try {
     const headers = { "Content-Type": "application/json" };
     const pin = $("geminiPin").value.trim();
@@ -760,8 +856,13 @@ async function sendGemini() {
     const reqBody = {
       model: modelName,
       contents: geminiHistory,
+      stream: true,
     };
-    if (modelName === "gemini-3.8-flash" || modelName === "gemini-3.5-flash") {
+    if (
+      modelName === "gemini-3.8-flash" ||
+      modelName === "gemini-3.5-flash" ||
+      modelName === "gemini-3-flash-preview"
+    ) {
       reqBody.generationConfig = {
         thinkingConfig: { thinkingLevel: "LOW" },
       };
@@ -772,24 +873,79 @@ async function sendGemini() {
       headers,
       body: JSON.stringify(reqBody),
     });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error((data.error && (data.error.message || data.error)) || "HTTP " + res.status);
+
+    const contentType = res.headers.get("content-type") || "";
+    if (res.ok && contentType.includes("text/event-stream") && res.body) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let fullReply = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith("data:")) continue;
+          const jsonStr = trimmed.slice(5).trim();
+          if (!jsonStr || jsonStr === "[DONE]") continue;
+          try {
+            const chunk = JSON.parse(jsonStr);
+            const parts =
+              chunk.candidates &&
+              chunk.candidates[0] &&
+              chunk.candidates[0].content &&
+              chunk.candidates[0].content.parts
+                ? chunk.candidates[0].content.parts
+                : [];
+            for (const p of parts) {
+              if (p.text && !p.thought) {
+                fullReply += p.text;
+              }
+            }
+            if (fullReply) {
+              textEl.textContent = fullReply;
+              box.scrollTop = box.scrollHeight;
+            }
+          } catch {
+            // Ignore partial JSON
+          }
+        }
+      }
+
+      if (!fullReply) fullReply = "(Пустой ответ)";
+      textEl.textContent = fullReply;
+      geminiHistory.push({ role: "model", parts: [{ text: fullReply }] });
+      attachGeminiActions(modelEl, () => fullReply);
+    } else {
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const errMsg = (data.error && (data.error.message || data.error)) || "HTTP " + res.status;
+        if (res.status === 503 || res.status === 429) {
+          throw new Error(`${errMsg} — попробуйте выбрать другую модель в списке (например, gemini-3-flash-preview или gemini-3.5-flash-lite).`);
+        }
+        throw new Error(errMsg);
+      }
+
+      const reply =
+        data.candidates &&
+        data.candidates[0] &&
+        data.candidates[0].content &&
+        data.candidates[0].content.parts
+          ? data.candidates[0].content.parts.map((p) => p.text || "").join("")
+          : "(Пустой ответ)";
+
+      textEl.textContent = reply;
+      geminiHistory.push({ role: "model", parts: [{ text: reply }] });
+      attachGeminiActions(modelEl, () => reply);
     }
-
-    const reply =
-      data.candidates &&
-      data.candidates[0] &&
-      data.candidates[0].content &&
-      data.candidates[0].content.parts
-        ? data.candidates[0].content.parts.map((p) => p.text || "").join("")
-        : "(Пустой ответ)";
-
-    geminiHistory.push({ role: "model", parts: [{ text: reply }] });
-    renderGeminiMsg("model", reply);
   } catch (err) {
     geminiHistory.pop();
-    renderGeminiMsg("model", "Ошибка: " + (err.message || err));
+    textEl.textContent = "Ошибка: " + (err.message || err);
   } finally {
     btn.disabled = false;
   }
