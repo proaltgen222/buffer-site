@@ -66,7 +66,7 @@ export default async (req) => {
     }
   }
 
-  const model = (body.model || "gemini-3-flash-preview").replace(/[^a-zA-Z0-9._-]/g, "");
+  const model = (body.model || "gemini-3.5-flash").replace(/[^a-zA-Z0-9._-]/g, "");
   const contents = body.contents || [
     { role: "user", parts: [{ text: String(body.prompt || "") }] },
   ];
