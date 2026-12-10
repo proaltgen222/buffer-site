@@ -4,30 +4,39 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Headers": "Content-Type, X-Proxy-Pin",
 };
 
-export async function handler(event) {
-  if (event.httpMethod === "OPTIONS") {
-    return { statusCode: 204, headers: CORS_HEADERS, body: "" };
+function getEnv(name) {
+  return (
+    (globalThis.Netlify && Netlify.env && Netlify.env.get(name)) ||
+    (typeof process !== "undefined" && process.env && process.env[name]) ||
+    ""
+  );
+}
+
+function jsonResponse(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { ...CORS_HEADERS, "Content-Type": "application/json; charset=utf-8" },
+  });
+}
+
+export default async (req) => {
+  if (req.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
 
-  const apiKey = process.env.GEMINI_API_KEY || process.env.aistudio;
+  const apiKey = getEnv("GEMINI_API_KEY") || getEnv("aistudio");
   if (!apiKey) {
-    return {
-      statusCode: 500,
-      headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
-      body: JSON.stringify({ error: "GEMINI_API_KEY is not configured on Netlify" }),
-    };
+    return jsonResponse({ error: "GEMINI_API_KEY is not configured on Netlify" }, 500);
   }
 
-  if (event.httpMethod === "GET") {
-    const requiredPin = process.env.PROXY_PIN;
+  const requiredPin = getEnv("PROXY_PIN");
+
+  if (req.method === "GET") {
     if (requiredPin) {
-      const providedPin = event.headers["x-proxy-pin"] || event.headers["X-Proxy-Pin"] || (event.queryStringParameters && event.queryStringParameters.pin) || "";
+      const url = new URL(req.url);
+      const providedPin = req.headers.get("x-proxy-pin") || url.searchParams.get("pin") || "";
       if (providedPin !== requiredPin) {
-        return {
-          statusCode: 401,
-          headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
-          body: JSON.stringify({ error: "Неверный PIN-код прокси" }),
-        };
+        return jsonResponse({ error: "Неверный PIN-код прокси" }, 401);
       }
     }
     const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`);
@@ -35,45 +44,28 @@ export async function handler(event) {
     const models = (data.models || [])
       .filter((m) => (m.supportedGenerationMethods || []).includes("generateContent"))
       .map((m) => ({ id: m.name.replace(/^models\//, ""), name: m.displayName }));
-    return {
-      statusCode: r.status,
-      headers: { ...CORS_HEADERS, "Content-Type": "application/json; charset=utf-8" },
-      body: JSON.stringify({ models }),
-    };
+    return jsonResponse({ models }, r.status);
   }
 
-  if (event.httpMethod !== "POST") {
-    return {
-      statusCode: 405,
-      headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
-      body: JSON.stringify({ error: "Method Not Allowed" }),
-    };
+  if (req.method !== "POST") {
+    return jsonResponse({ error: "Method Not Allowed" }, 405);
   }
 
   let body;
   try {
-    body = JSON.parse(event.body || "{}");
+    body = await req.json();
   } catch {
-    return {
-      statusCode: 400,
-      headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
-      body: JSON.stringify({ error: "Invalid JSON body" }),
-    };
+    return jsonResponse({ error: "Invalid JSON body" }, 400);
   }
 
-  const requiredPin = process.env.PROXY_PIN;
   if (requiredPin) {
-    const providedPin = event.headers["x-proxy-pin"] || event.headers["X-Proxy-Pin"] || body.pin || "";
+    const providedPin = req.headers.get("x-proxy-pin") || body.pin || "";
     if (providedPin !== requiredPin) {
-      return {
-        statusCode: 401,
-        headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
-        body: JSON.stringify({ error: "Неверный PIN-код прокси" }),
-      };
+      return jsonResponse({ error: "Неверный PIN-код прокси" }, 401);
     }
   }
 
-  const model = (body.model || "gemini-3.5-flash-lite").replace(/[^a-zA-Z0-9._-]/g, "");
+  const model = (body.model || "gemini-3-flash-preview").replace(/[^a-zA-Z0-9._-]/g, "");
   const contents = body.contents || [
     { role: "user", parts: [{ text: String(body.prompt || "") }] },
   ];
@@ -86,26 +78,35 @@ export async function handler(event) {
     payload.generationConfig = body.generationConfig;
   }
 
+  const isStream = body.stream === true;
+  const endpoint = isStream
+    ? `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`
+    : `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
   try {
-    const upstream = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      }
-    );
+    const upstream = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+
+    if (isStream && upstream.ok) {
+      return new Response(upstream.body, {
+        status: 200,
+        headers: {
+          ...CORS_HEADERS,
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache",
+        },
+      });
+    }
+
     const text = await upstream.text();
-    return {
-      statusCode: upstream.status,
+    return new Response(text, {
+      status: upstream.status,
       headers: { ...CORS_HEADERS, "Content-Type": "application/json; charset=utf-8" },
-      body: text,
-    };
+    });
   } catch (err) {
-    return {
-      statusCode: 502,
-      headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
-      body: JSON.stringify({ error: err.message || "Upstream request failed" }),
-    };
+    return jsonResponse({ error: err.message || "Upstream request failed" }, 502);
   }
-}
+};
