@@ -4,8 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Buffer — Быстрый обмен между телефоном и ПК</title>
-  <link rel="stylesheet" href="style.css?v=13" />
-  <script src="qrcode.min.js?v=13"></script>
+  <link rel="stylesheet" href="style.css?v=14" />
+  <script src="qrcode.min.js?v=14"></script>
 </head>
 <body>
   <div class="app">
@@ -92,7 +92,7 @@
     <section id="view-gemini" class="gemini-panel hidden">
       <div class="card gemini-config">
         <div class="gemini-config-row">
-          <input type="password" id="geminiPin" placeholder="PIN (1337)" style="max-width: 140px;" autocomplete="off" />
+          <input type="password" id="geminiPin" placeholder="PIN" style="max-width: 140px;" autocomplete="off" />
           <select id="geminiModel" class="select-input">
             <option value="gemini-3.5-flash">gemini-3.5-flash</option>
           </select>
@@ -100,7 +100,7 @@
           <button type="button" id="geminiClearBtn" class="btn-secondary">Очистить чат</button>
         </div>
         <div id="geminiProxyRow" class="gemini-proxy-row hidden">
-          <input type="text" id="geminiProxyUrl" placeholder="URL прокси (напр. https://buffer-site.netlify.app/.netlify/functions/gemini)" />
+          <input type="text" id="geminiProxyUrl" placeholder="URL прокси (напр. https://buffer-site.netlify.app/api/gemini)" />
         </div>
       </div>
 
@@ -124,6 +124,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="app.js?v=13"></script>
+  <script src="app.js?v=14"></script>
 </body>
 </html>
