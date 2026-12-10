@@ -212,6 +212,7 @@ function addFeedItem(item) {
   } else {
     const url = URL.createObjectURL(item.blob);
     const isImage = item.mime && item.mime.startsWith("image/");
+    const isPdf = item.mime === "application/pdf" || /\.pdf$/i.test(item.name || "");
     el.innerHTML = `
       <div class="feed-meta"><span>📎 ${dirLabel}</span><span>${time}</span></div>
       <div class="feed-text"><b>${escapeHtml(item.name)}</b> (${formatBytes(item.size)})</div>
@@ -220,6 +221,20 @@ function addFeedItem(item) {
         <a class="btn-primary" href="${url}" download="${escapeHtml(item.name)}" style="text-decoration:none;display:inline-block;">⬇️ Скачать</a>
       </div>
     `;
+    if (isImage || isPdf) {
+      const toGemBtn = document.createElement("button");
+      toGemBtn.type = "button";
+      toGemBtn.className = "btn-secondary to-gemini-btn";
+      toGemBtn.textContent = "✨ В Gemini";
+      toGemBtn.onclick = async () => {
+        const mime = item.mime || (isPdf ? "application/pdf" : "image/jpeg");
+        const file = new File([item.blob], item.name || "attachment", { type: mime });
+        await addGeminiFiles([file]);
+        switchView("gemini");
+        $("geminiInput").focus();
+      };
+      el.querySelector(".feed-actions").appendChild(toGemBtn);
+    }
   }
   feed.prepend(el);
 }
@@ -698,10 +713,27 @@ document.addEventListener("drop", (e) => {
 });
 
 document.addEventListener("paste", (e) => {
-  if (!$("view-gemini").classList.contains("hidden")) return;
-
   const items = e.clipboardData && e.clipboardData.items ? Array.from(e.clipboardData.items) : [];
   const fileItems = items.filter((it) => it.kind === "file");
+
+  if (!$("view-gemini").classList.contains("hidden")) {
+    if (fileItems.length > 0) {
+      e.preventDefault();
+      const files = fileItems
+        .map((it) => it.getAsFile())
+        .filter(Boolean)
+        .map((f) => {
+          if (!f.name || f.name === "image.png") {
+            const ext = (f.type && f.type.split("/")[1]) || "png";
+            return new File([f], `screenshot_${Date.now()}.${ext}`, { type: f.type || "image/png" });
+          }
+          return f;
+        });
+      if (files.length) addGeminiFiles(files);
+    }
+    return;
+  }
+
   if (fileItems.length > 0) {
     e.preventDefault();
     const files = fileItems
@@ -755,14 +787,22 @@ enterRoom(initialRoom).catch((err) => {
 // ==========================================
 // Gemini Proxy Chat (via Netlify Function)
 // ==========================================
-document.querySelectorAll(".mode-btn").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    document.querySelectorAll(".mode-btn").forEach((b) => b.classList.remove("active"));
-    btn.classList.add("active");
-    const view = btn.dataset.view;
-    $("view-buffer").classList.toggle("hidden", view !== "buffer");
-    $("view-gemini").classList.toggle("hidden", view !== "gemini");
+const GEMINI_MAX_PDF_BYTES = 4 * 1024 * 1024;
+const GEMINI_MAX_TOTAL_B64 = 5.4 * 1024 * 1024;
+const GEMINI_IMG_MAX_DIM = 1600;
+
+let geminiPendingAttachments = [];
+
+function switchView(view) {
+  document.querySelectorAll(".mode-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.view === view);
   });
+  $("view-buffer").classList.toggle("hidden", view !== "buffer");
+  $("view-gemini").classList.toggle("hidden", view !== "gemini");
+}
+
+document.querySelectorAll(".mode-btn").forEach((btn) => {
+  btn.addEventListener("click", () => switchView(btn.dataset.view));
 });
 
 const defaultProxy = window.location.hostname.endsWith(".netlify.app")
@@ -773,9 +813,234 @@ $("geminiProxyUrl").addEventListener("change", () => {
   localStorage.setItem("buffer_gemini_proxy", $("geminiProxyUrl").value.trim());
 });
 
+$("geminiPin").value = sessionStorage.getItem("buffer_gemini_pin") || "";
+$("geminiPin").addEventListener("input", () => {
+  sessionStorage.setItem("buffer_gemini_pin", $("geminiPin").value.trim());
+});
+
+$("geminiSettingsToggle").addEventListener("click", () => {
+  $("geminiProxyRow").classList.toggle("hidden");
+});
+
 const geminiHistory = [];
 
-function createGeminiMsgEl(role, text) {
+async function compressImageIfNeeded(file) {
+  let bitmap = null;
+  let width = 0;
+  let height = 0;
+  let objectUrl = null;
+  try {
+    if (typeof createImageBitmap === "function") {
+      bitmap = await createImageBitmap(file);
+      width = bitmap.width;
+      height = bitmap.height;
+    } else {
+      objectUrl = URL.createObjectURL(file);
+      const img = await new Promise((resolve, reject) => {
+        const i = new Image();
+        i.onload = () => resolve(i);
+        i.onerror = reject;
+        i.src = objectUrl;
+      });
+      bitmap = img;
+      width = img.naturalWidth;
+      height = img.naturalHeight;
+    }
+
+    if (file.size <= 400 * 1024 && width <= GEMINI_IMG_MAX_DIM && height <= GEMINI_IMG_MAX_DIM) {
+      const raw = new Uint8Array(await file.arrayBuffer());
+      return { mimeType: file.type || "image/png", base64: bytesToBase64(raw), previewUrl: URL.createObjectURL(file) };
+    }
+
+    const scale = Math.min(1, GEMINI_IMG_MAX_DIM / Math.max(width, height));
+    const targetW = Math.max(1, Math.round(width * scale));
+    const targetH = Math.max(1, Math.round(height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, targetW, targetH);
+    ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.85));
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    return { mimeType: "image/jpeg", base64: bytesToBase64(bytes), previewUrl: URL.createObjectURL(blob) };
+  } finally {
+    if (bitmap && typeof bitmap.close === "function") bitmap.close();
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+  }
+}
+
+function renderGeminiAttachments() {
+  const box = $("geminiAttachments");
+  box.innerHTML = "";
+  if (geminiPendingAttachments.length === 0) {
+    box.classList.add("hidden");
+    return;
+  }
+  box.classList.remove("hidden");
+
+  geminiPendingAttachments.forEach((att, idx) => {
+    const chip = document.createElement("div");
+    chip.className = "gemini-att-chip";
+    if (att.mimeType.startsWith("image/")) {
+      const img = document.createElement("img");
+      img.src = att.previewUrl;
+      img.alt = att.name;
+      chip.appendChild(img);
+    } else {
+      const pill = document.createElement("div");
+      pill.className = "gemini-att-pdf";
+      pill.textContent = "📄 " + att.name;
+      chip.appendChild(pill);
+    }
+
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "gemini-att-remove";
+    rm.textContent = "×";
+    rm.title = "Удалить";
+    rm.onclick = () => {
+      if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
+      geminiPendingAttachments.splice(idx, 1);
+      renderGeminiAttachments();
+    };
+    chip.appendChild(rm);
+    box.appendChild(chip);
+  });
+}
+
+async function addGeminiFiles(fileList) {
+  for (const file of fileList) {
+    const isImage = file.type && file.type.startsWith("image/");
+    const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name || "");
+    if (!isImage && !isPdf) {
+      showToast("Поддерживаются только картинки и PDF");
+      continue;
+    }
+
+    let prepared;
+    try {
+      if (isPdf) {
+        if (file.size > GEMINI_MAX_PDF_BYTES) {
+          showToast("PDF больше 4 МБ (лимит прокси)");
+          continue;
+        }
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        prepared = { mimeType: "application/pdf", base64: bytesToBase64(bytes), previewUrl: "" };
+      } else {
+        prepared = await compressImageIfNeeded(file);
+      }
+    } catch {
+      showToast("Не удалось обработать файл: " + (file.name || ""));
+      continue;
+    }
+
+    const currentB64 = geminiPendingAttachments.reduce((acc, a) => acc + a.base64.length, 0);
+    if (currentB64 + prepared.base64.length > GEMINI_MAX_TOTAL_B64) {
+      if (prepared.previewUrl) URL.revokeObjectURL(prepared.previewUrl);
+      showToast("Суммарный размер вложений превышает лимит (~4 МБ)");
+      break;
+    }
+
+    geminiPendingAttachments.push({
+      id: Math.random().toString(36).slice(2, 9),
+      name: file.name || (isPdf ? "document.pdf" : "image.png"),
+      mimeType: prepared.mimeType,
+      base64: prepared.base64,
+      previewUrl: prepared.previewUrl,
+    });
+  }
+  renderGeminiAttachments();
+}
+
+function renderMarkdownSafe(src) {
+  let escaped = escapeHtml(src || "");
+  const codeBlocks = [];
+
+  escaped = escaped.replace(/```([a-zA-Z0-9_-]*)\r?\n([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = codeBlocks.length;
+    const label = lang || "code";
+    codeBlocks.push(
+      `<div class="md-code-wrap"><div class="md-code-header"><span>${label}</span><button type="button" class="btn-secondary btn-small md-copy-code">Копировать</button></div><pre><code>${code.replace(/\n$/, "")}</code></pre></div>`
+    );
+    return `@@CODEBLOCK_${idx}@@`;
+  });
+
+  escaped = escaped.replace(/`([^`\n]+)`/g, '<code class="md-inline-code">$1</code>');
+  escaped = escaped.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  escaped = escaped.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
+
+  const lines = escaped.split(/\r?\n/);
+  const out = [];
+  let listType = null;
+
+  const closeList = () => {
+    if (listType) {
+      out.push(`</${listType}>`);
+      listType = null;
+    }
+  };
+
+  for (const line of lines) {
+    if (/^@@CODEBLOCK_\d+@@$/.test(line.trim())) {
+      closeList();
+      out.push(line.trim());
+      continue;
+    }
+    const hMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    if (hMatch) {
+      closeList();
+      const lvl = hMatch[1].length;
+      out.push(`<h${lvl}>${hMatch[2]}</h${lvl}>`);
+      continue;
+    }
+    const ulMatch = line.match(/^[-*]\s+(.+)$/);
+    if (ulMatch) {
+      if (listType !== "ul") {
+        closeList();
+        listType = "ul";
+        out.push("<ul>");
+      }
+      out.push(`<li>${ulMatch[1]}</li>`);
+      continue;
+    }
+    const olMatch = line.match(/^\d+\.\s+(.+)$/);
+    if (olMatch) {
+      if (listType !== "ol") {
+        closeList();
+        listType = "ol";
+        out.push("<ol>");
+      }
+      out.push(`<li>${olMatch[1]}</li>`);
+      continue;
+    }
+    closeList();
+    if (line.trim() === "") {
+      out.push("");
+    } else {
+      out.push(`<p>${line}</p>`);
+    }
+  }
+  closeList();
+
+  let html = out.join("\n").replace(/(<p>.*?<\/p>\n?)+/g, (m) => m);
+  html = html.replace(/@@CODEBLOCK_(\d+)@@/g, (_, idx) => codeBlocks[Number(idx)] || "");
+  return html;
+}
+
+$("geminiMessages").addEventListener("click", (e) => {
+  const btn = e.target.closest(".md-copy-code");
+  if (!btn) return;
+  const codeEl = btn.closest(".md-code-wrap")?.querySelector("pre code");
+  if (codeEl) {
+    navigator.clipboard.writeText(codeEl.textContent || "");
+    showToast("Код скопирован!");
+  }
+});
+
+function createGeminiMsgEl(role, text, attachments = []) {
   const box = $("geminiMessages");
   const empty = box.querySelector(".empty-hint");
   if (empty) empty.remove();
@@ -783,11 +1048,36 @@ function createGeminiMsgEl(role, text) {
   const el = document.createElement("div");
   el.className = "gemini-msg " + role;
   const label = role === "user" ? "Вы" : "Gemini";
-  el.innerHTML = `
-    <div class="gemini-msg-role"><span>${label}</span></div>
-    <div class="gemini-msg-text"></div>
-  `;
-  el.querySelector(".gemini-msg-text").textContent = text;
+  el.innerHTML = `<div class="gemini-msg-role"><span>${label}</span></div>`;
+
+  if (attachments.length > 0) {
+    const attWrap = document.createElement("div");
+    attWrap.className = "gemini-msg-attachments";
+    for (const att of attachments) {
+      if (att.mimeType.startsWith("image/")) {
+        const img = document.createElement("img");
+        img.src = `data:${att.mimeType};base64,${att.base64}`;
+        img.alt = att.name;
+        attWrap.appendChild(img);
+      } else {
+        const pill = document.createElement("div");
+        pill.className = "gemini-msg-pdf-pill";
+        pill.textContent = "📄 " + att.name;
+        attWrap.appendChild(pill);
+      }
+    }
+    el.appendChild(attWrap);
+  }
+
+  const textEl = document.createElement("div");
+  textEl.className = "gemini-msg-text";
+  if (role === "model") {
+    textEl.innerHTML = renderMarkdownSafe(text);
+  } else {
+    textEl.textContent = text;
+  }
+  el.appendChild(textEl);
+
   box.appendChild(el);
   box.scrollTop = box.scrollHeight;
   return el;
@@ -819,27 +1109,60 @@ function attachGeminiActions(el, getText) {
   el.appendChild(actions);
 }
 
-function renderGeminiMsg(role, text) {
-  const el = createGeminiMsgEl(role, text);
+function renderGeminiMsg(role, text, attachments = []) {
+  const el = createGeminiMsgEl(role, text, attachments);
   if (role === "model") {
     attachGeminiActions(el, () => text);
   }
 }
 
+function pruneOldHistoryAttachments() {
+  const maxBytes = 4.8 * 1024 * 1024;
+  if (JSON.stringify(geminiHistory).length <= maxBytes) return;
+  for (let i = 0; i < geminiHistory.length - 1; i++) {
+    const turn = geminiHistory[i];
+    if (!turn || !Array.isArray(turn.parts)) continue;
+    let changed = false;
+    turn.parts = turn.parts.map((p) => {
+      if (p.inlineData) {
+        changed = true;
+        return { text: "[Предыдущее вложение]" };
+      }
+      return p;
+    });
+    if (changed && JSON.stringify(geminiHistory).length <= maxBytes) break;
+  }
+}
+
 async function sendGemini() {
-  const prompt = $("geminiInput").value.trim();
+  const rawPrompt = $("geminiInput").value.trim();
   const proxyUrl = $("geminiProxyUrl").value.trim();
-  if (!prompt) return;
+  const attachments = geminiPendingAttachments.slice();
+
+  if (!rawPrompt && attachments.length === 0) return;
   if (!proxyUrl) {
-    showToast("Укажите URL Netlify-прокси!");
+    showToast("Укажите URL Netlify-прокси в ⚙️!");
     return;
   }
 
+  const prompt = rawPrompt || "Разбери и помоги решить/объяснить то, что на изображении/в файле.";
   const btn = $("geminiSendBtn");
   btn.disabled = true;
   $("geminiInput").value = "";
-  geminiHistory.push({ role: "user", parts: [{ text: prompt }] });
-  renderGeminiMsg("user", prompt);
+
+  const userParts = attachments.map((att) => ({
+    inlineData: { mimeType: att.mimeType, data: att.base64 },
+  }));
+  userParts.push({ text: prompt });
+
+  geminiHistory.push({ role: "user", parts: userParts });
+  renderGeminiMsg("user", rawPrompt || "(Вложение без текста)", attachments);
+
+  attachments.forEach((a) => { if (a.previewUrl) URL.revokeObjectURL(a.previewUrl); });
+  geminiPendingAttachments = [];
+  renderGeminiAttachments();
+
+  pruneOldHistoryAttachments();
 
   const modelEl = createGeminiMsgEl("model", "...");
   const textEl = modelEl.querySelector(".gemini-msg-text");
@@ -906,7 +1229,7 @@ async function sendGemini() {
               }
             }
             if (fullReply) {
-              textEl.textContent = fullReply;
+              textEl.innerHTML = renderMarkdownSafe(fullReply);
               box.scrollTop = box.scrollHeight;
             }
           } catch {
@@ -916,7 +1239,7 @@ async function sendGemini() {
       }
 
       if (!fullReply) fullReply = "(Пустой ответ)";
-      textEl.textContent = fullReply;
+      textEl.innerHTML = renderMarkdownSafe(fullReply);
       geminiHistory.push({ role: "model", parts: [{ text: fullReply }] });
       attachGeminiActions(modelEl, () => fullReply);
     } else {
@@ -924,7 +1247,7 @@ async function sendGemini() {
       if (!res.ok) {
         const errMsg = (data.error && (data.error.message || data.error)) || "HTTP " + res.status;
         if (res.status === 503 || res.status === 429) {
-          throw new Error(`${errMsg} — попробуйте выбрать другую модель в списке (например, gemini-3-flash-preview или gemini-3.5-flash-lite).`);
+          throw new Error(`${errMsg} — попробуйте повторить запрос через пару секунд.`);
         }
         throw new Error(errMsg);
       }
@@ -937,7 +1260,7 @@ async function sendGemini() {
           ? data.candidates[0].content.parts.map((p) => p.text || "").join("")
           : "(Пустой ответ)";
 
-      textEl.textContent = reply;
+      textEl.innerHTML = renderMarkdownSafe(reply);
       geminiHistory.push({ role: "model", parts: [{ text: reply }] });
       attachGeminiActions(modelEl, () => reply);
     }
@@ -949,11 +1272,62 @@ async function sendGemini() {
   }
 }
 
+$("geminiAttachBtn").addEventListener("click", () => $("geminiFileInput").click());
+$("geminiFileInput").addEventListener("change", (e) => {
+  if (e.target.files.length) addGeminiFiles(e.target.files);
+  e.target.value = "";
+});
+
+$("geminiCameraBtn").addEventListener("click", () => $("geminiCameraInput").click());
+$("geminiCameraInput").addEventListener("change", (e) => {
+  if (e.target.files.length) {
+    const files = Array.from(e.target.files).map((f) => {
+      const ext = (f.type && f.type.split("/")[1]) || "jpg";
+      return new File([f], `photo_${Date.now()}.${ext}`, { type: f.type || "image/jpeg" });
+    });
+    addGeminiFiles(files);
+  }
+  e.target.value = "";
+});
+
+const geminiChatCard = $("geminiChatCard");
+let gemDragCounter = 0;
+document.addEventListener("dragenter", (e) => {
+  if ($("view-gemini").classList.contains("hidden")) return;
+  if (e.dataTransfer && Array.from(e.dataTransfer.types).includes("Files")) {
+    gemDragCounter++;
+    geminiChatCard.classList.add("dragover");
+  }
+});
+document.addEventListener("dragleave", () => {
+  if ($("view-gemini").classList.contains("hidden")) return;
+  gemDragCounter = Math.max(0, gemDragCounter - 1);
+  if (gemDragCounter === 0) geminiChatCard.classList.remove("dragover");
+});
+document.addEventListener("dragover", (e) => {
+  if ($("view-gemini").classList.contains("hidden")) return;
+  if (e.dataTransfer && Array.from(e.dataTransfer.types).includes("Files")) {
+    e.preventDefault();
+  }
+});
+document.addEventListener("drop", (e) => {
+  if ($("view-gemini").classList.contains("hidden")) return;
+  if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+    e.preventDefault();
+    gemDragCounter = 0;
+    geminiChatCard.classList.remove("dragover");
+    addGeminiFiles(e.dataTransfer.files);
+  }
+});
+
 $("geminiSendBtn").addEventListener("click", sendGemini);
 $("geminiInput").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) sendGemini();
 });
 $("geminiClearBtn").addEventListener("click", () => {
   geminiHistory.length = 0;
+  geminiPendingAttachments.forEach((a) => { if (a.previewUrl) URL.revokeObjectURL(a.previewUrl); });
+  geminiPendingAttachments = [];
+  renderGeminiAttachments();
   $("geminiMessages").innerHTML = `<p class="empty-hint">Чат очищен.</p>`;
 });
