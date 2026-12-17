@@ -2,7 +2,7 @@
 // Buffer — E2E Encrypted HTTPS Room Sync (ntfy.sh)
 // ==========================================
 
-const NTFY_BASE = "https://ntfy.sh";
+const NTFY_BASE = "https://ntfy.envs.net";
 const MAX_INLINE_B64 = 2400; // bytes of encrypted payload sent inline via POST
 const SINGLE_PUT_LIMIT = 14 * 1024 * 1024; // 14 MB (ntfy.sh max attachment is 15 MB)
 const CHUNK_SIZE = 10 * 1024 * 1024; // 10 MB per chunk for files > 14 MB
@@ -377,7 +377,7 @@ async function pollOnce(initial = false) {
     }
     return true;
   } catch {
-    setStatus("offline", "Нет связи с ntfy.sh");
+    setStatus("offline", "Нет связи с сервером");
     return false;
   } finally {
     clearTimeout(timer);
@@ -460,7 +460,7 @@ async function enterRoom(rawCode) {
     setStatus("online", "Подключено (HTTPS)");
     openSSE();
   } else {
-    setStatus("offline", "Нет связи с ntfy.sh");
+    setStatus("offline", "Нет связи с сервером");
     startPolling(4000);
   }
 }
