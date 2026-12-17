@@ -18,8 +18,15 @@ let pollTimer = null;
 let isPollingMode = false;
 let lastEventId = null;
 let roomWipedAt = 0;
+let pollInFlight = false;
+let consecutivePollErrors = 0;
 const seenIds = new Set();
+const seenMsgIds = new Set();
 const chunkBuffers = new Map(); // fileId -> { meta, parts: Map<idx, Uint8Array>, total }
+
+function makeMsgId() {
+  return `${senderId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+}
 
 function getRoomShareUrl() {
   return window.location.origin + window.location.pathname + "?room=" + encodeURIComponent(currentRoom);
@@ -261,7 +268,12 @@ async function handleNtfyMessage(msg) {
     const { meta, body } = await decryptAndUnpack(packed, currentRoom);
     const isMine = meta.senderId === senderId;
 
+    if (meta.msgId && seenMsgIds.has(meta.msgId)) {
+      return;
+    }
+
     if (meta.kind === "wipe") {
+      if (meta.msgId) seenMsgIds.add(meta.msgId);
       roomWipedAt = Math.max(roomWipedAt, meta.ts || (msg.time ? msg.time * 1000 : Date.now()));
       chunkBuffers.clear();
       setProgress(false);
@@ -276,10 +288,12 @@ async function handleNtfyMessage(msg) {
     }
 
     if (meta.kind === "text") {
+      if (meta.msgId) seenMsgIds.add(meta.msgId);
       const text = new TextDecoder().decode(body);
       addFeedItem({ kind: "text", text, isMine, ts: meta.ts });
       if (!isMine) showToast("Получен текст!");
     } else if (meta.kind === "file") {
+      if (meta.msgId) seenMsgIds.add(meta.msgId);
       const blob = new Blob([body], { type: meta.mime || "application/octet-stream" });
       addFeedItem({ kind: "file", name: meta.name, size: meta.size, mime: meta.mime, blob, isMine, ts: meta.ts });
       if (!isMine) showToast("Получен файл: " + meta.name);
@@ -294,6 +308,7 @@ async function handleNtfyMessage(msg) {
       setProgress(true, `Получение: ${meta.name} (${buf.parts.size}/${buf.total})`, pct);
 
       if (buf.parts.size === buf.total) {
+        if (meta.msgId) seenMsgIds.add(meta.msgId);
         const ordered = [];
         for (let i = 0; i < buf.total; i++) {
           ordered.push(buf.parts.get(i));
@@ -312,6 +327,8 @@ async function handleNtfyMessage(msg) {
 
 async function pollOnce(initial = false) {
   if (!currentTopic) return false;
+  if (pollInFlight && !initial) return true;
+  pollInFlight = true;
   const since = initial || !lastEventId ? INITIAL_SINCE : lastEventId;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
@@ -372,22 +389,34 @@ async function pollOnce(initial = false) {
       await handleNtfyMessage(obj);
     }
 
+    consecutivePollErrors = 0;
     if (isPollingMode) {
       setStatus("online", "Подключено (HTTPS опрос)");
     }
     return true;
   } catch {
-    setStatus("offline", "Нет связи с сервером");
+    consecutivePollErrors++;
+    if (initial || consecutivePollErrors >= 2) {
+      setStatus("offline", "Нет связи с сервером");
+    }
     return false;
   } finally {
     clearTimeout(timer);
+    pollInFlight = false;
   }
 }
 
-function startPolling(intervalMs = 2500) {
-  if (pollTimer) clearInterval(pollTimer);
+function startPolling(intervalMs = 3500) {
+  if (pollTimer) clearTimeout(pollTimer);
   isPollingMode = true;
-  pollTimer = setInterval(() => pollOnce(false), intervalMs);
+  const loop = async () => {
+    if (!isPollingMode) return;
+    await pollOnce(false);
+    if (isPollingMode) {
+      pollTimer = setTimeout(loop, intervalMs);
+    }
+  };
+  pollTimer = setTimeout(loop, intervalMs);
 }
 
 function openSSE() {
@@ -400,8 +429,9 @@ function openSSE() {
 
   eventSource.onopen = () => {
     isPollingMode = false;
+    consecutivePollErrors = 0;
     if (pollTimer) {
-      clearInterval(pollTimer);
+      clearTimeout(pollTimer);
       pollTimer = null;
     }
     setStatus("online", "Подключено (HTTPS поток)");
@@ -424,7 +454,7 @@ function openSSE() {
       eventSource = null;
     }
     setStatus("connecting", "Переход на HTTPS опрос...");
-    startPolling(2500);
+    startPolling(3500);
     pollOnce(false);
   };
 }
@@ -438,12 +468,15 @@ async function enterRoom(rawCode) {
     eventSource = null;
   }
   if (pollTimer) {
-    clearInterval(pollTimer);
+    clearTimeout(pollTimer);
     pollTimer = null;
   }
   isPollingMode = false;
+  pollInFlight = false;
+  consecutivePollErrors = 0;
   roomWipedAt = 0;
   seenIds.clear();
+  seenMsgIds.clear();
   lastEventId = null;
   chunkBuffers.clear();
   clearFeedUI();
@@ -470,6 +503,7 @@ function uploadBinaryToNtfy(bytes, label, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", `${NTFY_BASE}/${currentTopic}`, true);
+    xhr.timeout = 60000;
     xhr.setRequestHeader("Filename", "item.bin");
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
 
@@ -490,6 +524,7 @@ function uploadBinaryToNtfy(bytes, label, onProgress) {
       }
     };
     xhr.onerror = () => reject(new Error("Network error"));
+    xhr.ontimeout = () => reject(new Error("Таймаут загрузки"));
     xhr.send(bytes);
   });
 }
@@ -500,9 +535,12 @@ async function sendText() {
 
   const btn = $("sendTextBtn");
   btn.disabled = true;
+  const controller = new AbortController();
+  const postTimer = setTimeout(() => controller.abort(), 15000);
   try {
     const bodyBytes = new TextEncoder().encode(text);
-    const meta = { kind: "text", senderId, ts: Date.now() };
+    const msgId = makeMsgId();
+    const meta = { kind: "text", msgId, senderId, ts: Date.now() };
     const encrypted = await packAndEncrypt(meta, bodyBytes, currentRoom);
 
     let respData = null;
@@ -511,6 +549,7 @@ async function sendText() {
         method: "POST",
         headers: { "Content-Type": "text/plain; charset=utf-8" },
         body: "enc:" + bytesToBase64(encrypted),
+        signal: controller.signal,
       });
       if (!res.ok) throw new Error("HTTP " + res.status);
       respData = await res.json();
@@ -526,13 +565,18 @@ async function sendText() {
       seenIds.add(respData.id);
       lastEventId = respData.id;
     }
-    addFeedItem({ kind: "text", text, isMine: true, ts: meta.ts });
+    if (!seenMsgIds.has(msgId)) {
+      seenMsgIds.add(msgId);
+      addFeedItem({ kind: "text", text, isMine: true, ts: meta.ts });
+    }
     $("textInput").value = "";
     showToast("Отправлено!");
   } catch (err) {
     setProgress(false);
-    showToast("Ошибка отправки: " + err.message);
+    const msg = err && err.name === "AbortError" ? "Таймаут отправки (15с)" : err.message;
+    showToast("Ошибка отправки: " + msg);
   } finally {
+    clearTimeout(postTimer);
     btn.disabled = false;
   }
 }
@@ -547,10 +591,11 @@ async function sendFiles(fileList) {
 
     try {
       const ts = Date.now();
+      const msgId = makeMsgId();
       if (file.size <= SINGLE_PUT_LIMIT) {
         setProgress(true, "Шифрование: " + file.name, 0);
         const bytes = new Uint8Array(await file.arrayBuffer());
-        const meta = { kind: "file", name: file.name, mime: file.type, size: file.size, senderId, ts };
+        const meta = { kind: "file", msgId, name: file.name, mime: file.type, size: file.size, senderId, ts };
         const encrypted = await packAndEncrypt(meta, bytes, currentRoom);
 
         const resp = await uploadBinaryToNtfy(encrypted, file.name, (loaded, total) => {
@@ -570,6 +615,7 @@ async function sendFiles(fileList) {
           const sliceBytes = new Uint8Array(await file.slice(start, end).arrayBuffer());
           const meta = {
             kind: "file-chunk",
+            msgId,
             fileId,
             idx,
             total: totalChunks,
@@ -592,7 +638,10 @@ async function sendFiles(fileList) {
       }
 
       setProgress(false);
-      addFeedItem({ kind: "file", name: file.name, size: file.size, mime: file.type, blob: file, isMine: true, ts });
+      if (!seenMsgIds.has(msgId)) {
+        seenMsgIds.add(msgId);
+        addFeedItem({ kind: "file", name: file.name, size: file.size, mime: file.type, blob: file, isMine: true, ts });
+      }
       showToast("Файл отправлен: " + file.name);
     } catch (err) {
       setProgress(false);
@@ -611,7 +660,7 @@ async function wipeRoom() {
   if (!currentTopic) return;
   const ts = Date.now();
   try {
-    const encrypted = await packAndEncrypt({ kind: "wipe", senderId, ts }, new Uint8Array(0), currentRoom);
+    const encrypted = await packAndEncrypt({ kind: "wipe", msgId: makeMsgId(), senderId, ts }, new Uint8Array(0), currentRoom);
     await fetch(`${NTFY_BASE}/${currentTopic}`, {
       method: "POST",
       headers: { "Content-Type": "text/plain; charset=utf-8" },
