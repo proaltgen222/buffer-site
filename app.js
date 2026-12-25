@@ -2,7 +2,22 @@
 // Buffer — E2E Encrypted HTTPS Room Sync (ntfy.sh)
 // ==========================================
 
-const NTFY_BASE = "https://ntfy.envs.net";
+const NTFY_SERVERS = [
+  "https://ntfy.adminforge.de",
+  "https://ntfy.hostux.net",
+  "https://ntfy.sh",
+];
+let activeNtfyIndex = 0;
+function getNtfyBase() {
+  return NTFY_SERVERS[activeNtfyIndex] || NTFY_SERVERS[0];
+}
+function getNtfyHost() {
+  try {
+    return new URL(getNtfyBase()).host;
+  } catch {
+    return getNtfyBase();
+  }
+}
 const MAX_INLINE_B64 = 2400; // bytes of encrypted payload sent inline via POST
 const SINGLE_PUT_LIMIT = 14 * 1024 * 1024; // 14 MB (ntfy.sh max attachment is 15 MB)
 const CHUNK_SIZE = 10 * 1024 * 1024; // 10 MB per chunk for files > 14 MB
@@ -21,6 +36,7 @@ let roomWipedAt = 0;
 let pollInFlight = false;
 let consecutivePollErrors = 0;
 const seenIds = new Set();
+const inFlightIds = new Set();
 const seenMsgIds = new Set();
 const chunkBuffers = new Map(); // fileId -> { meta, parts: Map<idx, Uint8Array>, total }
 
@@ -29,7 +45,8 @@ function makeMsgId() {
 }
 
 function getRoomShareUrl() {
-  return window.location.origin + window.location.pathname + "?room=" + encodeURIComponent(currentRoom);
+  const srvParam = activeNtfyIndex > 0 ? `&srv=${activeNtfyIndex}` : "";
+  return window.location.origin + window.location.pathname + "?room=" + encodeURIComponent(currentRoom) + srvParam;
 }
 
 // ---------- UI Helpers ----------
@@ -247,29 +264,82 @@ function addFeedItem(item) {
 }
 
 // ---------- Receiving & Sync (SSE + Polling Fallback) ----------
-async function handleNtfyMessage(msg) {
-  if (!msg || !msg.id) return;
-  if (seenIds.has(msg.id)) return;
-  seenIds.add(msg.id);
-  lastEventId = msg.id;
+async function fetchAttachmentWithRetry(url, retries = 2) {
+  let targetUrl = url;
+  if (window.location.protocol === "https:" && targetUrl.startsWith("http://")) {
+    targetUrl = "https://" + targetUrl.slice(7);
+  }
+  let lastErr = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 60000);
+    try {
+      const res = await fetch(targetUrl, { cache: "no-store", signal: controller.signal });
+      if (!res.ok) {
+        const err = new Error("HTTP " + res.status);
+        if (res.status === 429 || res.status >= 500) {
+          lastErr = err;
+        } else {
+          throw err;
+        }
+      } else {
+        return new Uint8Array(await res.arrayBuffer());
+      }
+    } catch (err) {
+      lastErr = err;
+      if (err && err.message && /^HTTP 4\d\d$/.test(err.message) && err.message !== "HTTP 429") {
+        throw err;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    if (attempt < retries) {
+      await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+    }
+  }
+  throw lastErr || new Error("Ошибка загрузки вложения");
+}
 
+async function handleNtfyMessage(msg) {
+  if (!msg || !msg.id) return true;
+  if (seenIds.has(msg.id) || inFlightIds.has(msg.id)) return true;
+
+  inFlightIds.add(msg.id);
+  const room = currentRoom;
+  const topic = currentTopic;
   let packed = null;
+  let showedSingleProgress = false;
+
   try {
     if (msg.attachment && msg.attachment.url) {
-      const res = await fetch(msg.attachment.url, { cache: "no-store" });
-      if (!res.ok) return;
-      packed = new Uint8Array(await res.arrayBuffer());
+      if (chunkBuffers.size === 0) {
+        setProgress(true, "Загрузка файла...", 50);
+        showedSingleProgress = true;
+      }
+      try {
+        packed = await fetchAttachmentWithRetry(msg.attachment.url, 2);
+      } catch (err) {
+        if (showedSingleProgress) setProgress(false);
+        console.error("Attachment download failed:", err);
+        showToast("Ошибка загрузки файла: " + (err && err.message ? err.message : "сеть"));
+        return false;
+      }
+      if (showedSingleProgress) setProgress(false);
     } else if (typeof msg.message === "string" && msg.message.startsWith("enc:")) {
       packed = base64ToBytes(msg.message.slice(4));
     } else {
-      return;
+      seenIds.add(msg.id);
+      return true;
     }
 
-    const { meta, body } = await decryptAndUnpack(packed, currentRoom);
+    if (currentTopic !== topic) return true;
+    seenIds.add(msg.id);
+
+    const { meta, body } = await decryptAndUnpack(packed, room);
     const isMine = meta.senderId === senderId;
 
     if (meta.msgId && seenMsgIds.has(meta.msgId)) {
-      return;
+      return true;
     }
 
     if (meta.kind === "wipe") {
@@ -279,12 +349,12 @@ async function handleNtfyMessage(msg) {
       setProgress(false);
       clearFeedUI();
       if (!isMine) showToast("История комнаты очищена");
-      return;
+      return true;
     }
 
     const itemTs = meta.ts || (msg.time ? msg.time * 1000 : Date.now());
     if (roomWipedAt && itemTs <= roomWipedAt) {
-      return;
+      return true;
     }
 
     if (meta.kind === "text") {
@@ -320,25 +390,30 @@ async function handleNtfyMessage(msg) {
         if (!isMine) showToast("Файл получен: " + meta.name);
       }
     }
+    return true;
   } catch {
     // Ignore undecryptable or malformed messages
+    return true;
+  } finally {
+    inFlightIds.delete(msg.id);
   }
 }
 
-async function pollOnce(initial = false) {
+async function pollOnce(initial = false, forceAll = false) {
   if (!currentTopic) return false;
   if (pollInFlight && !initial) return true;
   pollInFlight = true;
-  const since = initial || !lastEventId ? INITIAL_SINCE : lastEventId;
+  const topic = currentTopic;
+  const since = initial || forceAll || !lastEventId ? INITIAL_SINCE : lastEventId;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
   try {
-    let res = await fetch(`${NTFY_BASE}/${currentTopic}/json?poll=1&since=${encodeURIComponent(since)}`, {
+    let res = await fetch(`${getNtfyBase()}/${topic}/json?poll=1&since=${encodeURIComponent(since)}`, {
       cache: "no-store",
       signal: controller.signal,
     });
-    if (!res.ok && lastEventId) {
-      res = await fetch(`${NTFY_BASE}/${currentTopic}/json?poll=1&since=${INITIAL_SINCE}`, {
+    if (!res.ok && lastEventId && (res.status === 400 || res.status === 404)) {
+      res = await fetch(`${getNtfyBase()}/${topic}/json?poll=1&since=${INITIAL_SINCE}`, {
         cache: "no-store",
         signal: controller.signal,
       });
@@ -346,6 +421,7 @@ async function pollOnce(initial = false) {
     if (!res.ok) throw new Error("HTTP " + res.status);
 
     const text = await res.text();
+    if (currentTopic !== topic) return false;
     const lines = text.split("\n");
     const msgs = [];
     for (const line of lines) {
@@ -377,21 +453,27 @@ async function pollOnce(initial = false) {
       }
     }
 
+    let anyDownloadFailed = false;
     for (const obj of msgs) {
       const msgMs = obj.time ? obj.time * 1000 : Date.now();
       if (roomWipedAt && msgMs <= roomWipedAt - 2000) {
         if (obj.id) {
           seenIds.add(obj.id);
-          lastEventId = obj.id;
+          if (!anyDownloadFailed) lastEventId = obj.id;
         }
         continue;
       }
-      await handleNtfyMessage(obj);
+      const ok = await handleNtfyMessage(obj);
+      if (!ok) {
+        anyDownloadFailed = true;
+      } else if (!anyDownloadFailed && obj.id) {
+        lastEventId = obj.id;
+      }
     }
 
     consecutivePollErrors = 0;
     if (isPollingMode) {
-      setStatus("online", "Подключено (HTTPS опрос)");
+      setStatus("online", `Подключено (HTTPS опрос · ${getNtfyHost()})`);
     }
     return true;
   } catch {
@@ -406,14 +488,17 @@ async function pollOnce(initial = false) {
   }
 }
 
-function startPolling(intervalMs = 3500) {
+function startPolling(intervalMs = 6000) {
   if (pollTimer) clearTimeout(pollTimer);
   isPollingMode = true;
   const loop = async () => {
     if (!isPollingMode) return;
     await pollOnce(false);
     if (isPollingMode) {
-      pollTimer = setTimeout(loop, intervalMs);
+      const delay = consecutivePollErrors > 0
+        ? Math.min(30000, intervalMs * Math.pow(2, Math.min(consecutivePollErrors, 3)))
+        : intervalMs;
+      pollTimer = setTimeout(loop, delay);
     }
   };
   pollTimer = setTimeout(loop, intervalMs);
@@ -425,7 +510,7 @@ function openSSE() {
     eventSource = null;
   }
   const since = lastEventId || INITIAL_SINCE;
-  eventSource = new EventSource(`${NTFY_BASE}/${currentTopic}/sse?since=${encodeURIComponent(since)}`);
+  eventSource = new EventSource(`${getNtfyBase()}/${currentTopic}/sse?since=${encodeURIComponent(since)}`);
 
   eventSource.onopen = () => {
     isPollingMode = false;
@@ -434,14 +519,16 @@ function openSSE() {
       clearTimeout(pollTimer);
       pollTimer = null;
     }
-    setStatus("online", "Подключено (HTTPS поток)");
+    setStatus("online", `Подключено (HTTPS поток · ${getNtfyHost()})`);
   };
 
   eventSource.onmessage = (e) => {
     try {
       const obj = JSON.parse(e.data);
       if (obj.event === "message") {
-        handleNtfyMessage(obj);
+        handleNtfyMessage(obj).then((ok) => {
+          if (ok && obj.id) lastEventId = obj.id;
+        });
       }
     } catch {
       // Ignore parse error
@@ -454,7 +541,7 @@ function openSSE() {
       eventSource = null;
     }
     setStatus("connecting", "Переход на HTTPS опрос...");
-    startPolling(3500);
+    startPolling(6000);
     pollOnce(false);
   };
 }
@@ -476,6 +563,7 @@ async function enterRoom(rawCode) {
   consecutivePollErrors = 0;
   roomWipedAt = 0;
   seenIds.clear();
+  inFlightIds.clear();
   seenMsgIds.clear();
   lastEventId = null;
   chunkBuffers.clear();
@@ -488,13 +576,26 @@ async function enterRoom(rawCode) {
   setStatus("connecting", "Подключение по HTTPS...");
   currentTopic = await deriveTopic(code);
 
-  const ok = await pollOnce(true);
+  const startIdx = activeNtfyIndex;
+  let ok = await pollOnce(true);
+  if (!ok) {
+    for (let i = 0; i < NTFY_SERVERS.length; i++) {
+      if (i === startIdx) continue;
+      activeNtfyIndex = i;
+      ok = await pollOnce(true);
+      if (ok) {
+        renderQR(getRoomShareUrl());
+        break;
+      }
+    }
+  }
   if (ok) {
-    setStatus("online", "Подключено (HTTPS)");
+    setStatus("online", `Подключено (HTTPS · ${getNtfyHost()})`);
     openSSE();
   } else {
+    activeNtfyIndex = startIdx;
     setStatus("offline", "Нет связи с сервером");
-    startPolling(4000);
+    startPolling(8000);
   }
 }
 
@@ -502,7 +603,7 @@ async function enterRoom(rawCode) {
 function uploadBinaryToNtfy(bytes, label, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("PUT", `${NTFY_BASE}/${currentTopic}`, true);
+    xhr.open("POST", `${getNtfyBase()}/${currentTopic}`, true);
     xhr.timeout = 60000;
     xhr.setRequestHeader("Filename", "item.bin");
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
@@ -519,6 +620,8 @@ function uploadBinaryToNtfy(bytes, label, onProgress) {
         } catch {
           resolve({});
         }
+      } else if (xhr.status === 429) {
+        reject(new Error("HTTP 429 (лимит сервера, попробуйте позже)"));
       } else {
         reject(new Error("HTTP " + xhr.status));
       }
@@ -545,13 +648,15 @@ async function sendText() {
 
     let respData = null;
     if (encrypted.length <= MAX_INLINE_B64) {
-      const res = await fetch(`${NTFY_BASE}/${currentTopic}`, {
+      const res = await fetch(`${getNtfyBase()}/${currentTopic}`, {
         method: "POST",
         headers: { "Content-Type": "text/plain; charset=utf-8" },
         body: "enc:" + bytesToBase64(encrypted),
         signal: controller.signal,
       });
-      if (!res.ok) throw new Error("HTTP " + res.status);
+      if (!res.ok) {
+        throw new Error(res.status === 429 ? "HTTP 429 (лимит сервера, попробуйте позже)" : "HTTP " + res.status);
+      }
       respData = await res.json();
     } else {
       setProgress(true, "Отправка текста...", 50);
@@ -563,7 +668,6 @@ async function sendText() {
 
     if (respData && respData.id) {
       seenIds.add(respData.id);
-      lastEventId = respData.id;
     }
     if (!seenMsgIds.has(msgId)) {
       seenMsgIds.add(msgId);
@@ -598,12 +702,25 @@ async function sendFiles(fileList) {
         const meta = { kind: "file", msgId, name: file.name, mime: file.type, size: file.size, senderId, ts };
         const encrypted = await packAndEncrypt(meta, bytes, currentRoom);
 
-        const resp = await uploadBinaryToNtfy(encrypted, file.name, (loaded, total) => {
-          setProgress(true, "Отправка: " + file.name, Math.round((loaded / total) * 100));
-        });
+        let resp = null;
+        if (encrypted.length <= MAX_INLINE_B64) {
+          setProgress(true, "Отправка: " + file.name, 50);
+          const res = await fetch(`${getNtfyBase()}/${currentTopic}`, {
+            method: "POST",
+            headers: { "Content-Type": "text/plain; charset=utf-8" },
+            body: "enc:" + bytesToBase64(encrypted),
+          });
+          if (!res.ok) {
+            throw new Error(res.status === 429 ? "HTTP 429 (лимит сервера, попробуйте позже)" : "HTTP " + res.status);
+          }
+          resp = await res.json();
+        } else {
+          resp = await uploadBinaryToNtfy(encrypted, file.name, (loaded, total) => {
+            setProgress(true, "Отправка: " + file.name, Math.round((loaded / total) * 100));
+          });
+        }
         if (resp && resp.id) {
           seenIds.add(resp.id);
-          lastEventId = resp.id;
         }
       } else {
         const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
@@ -632,7 +749,6 @@ async function sendFiles(fileList) {
           });
           if (resp && resp.id) {
             seenIds.add(resp.id);
-            lastEventId = resp.id;
           }
         }
       }
@@ -661,7 +777,7 @@ async function wipeRoom() {
   const ts = Date.now();
   try {
     const encrypted = await packAndEncrypt({ kind: "wipe", msgId: makeMsgId(), senderId, ts }, new Uint8Array(0), currentRoom);
-    await fetch(`${NTFY_BASE}/${currentTopic}`, {
+    await fetch(`${getNtfyBase()}/${currentTopic}`, {
       method: "POST",
       headers: { "Content-Type": "text/plain; charset=utf-8" },
       body: "enc:" + bytesToBase64(encrypted),
@@ -707,7 +823,7 @@ $("pasteBtn").addEventListener("click", async () => {
 });
 
 $("refreshBtn").addEventListener("click", async () => {
-  const ok = await pollOnce(false);
+  const ok = await pollOnce(false, true);
   if (ok) showToast("Список обновлён");
 });
 
@@ -826,6 +942,10 @@ document.addEventListener("visibilitychange", () => {
 // Start initial room from ?room= or random 4-digit code, stripping ?room= from URL bar
 const urlParams = new URLSearchParams(window.location.search);
 const initialRoom = urlParams.get("room") || "";
+const srvParam = parseInt(urlParams.get("srv") || "", 10);
+if (!Number.isNaN(srvParam) && srvParam >= 0 && srvParam < NTFY_SERVERS.length) {
+  activeNtfyIndex = srvParam;
+}
 if (window.location.search) {
   history.replaceState(null, "", window.location.pathname);
 }
